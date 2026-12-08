@@ -1,0 +1,189 @@
+diff --git a/zig/kernels/cuda/dsv41/rdma_gather.cu b/zig/kernels/cuda/dsv41/rdma_gather.cu
+index 91f3743..88664ec 100644
+--- a/zig/kernels/cuda/dsv41/rdma_gather.cu
++++ b/zig/kernels/cuda/dsv41/rdma_gather.cu
+@@ -33,6 +33,12 @@ __device__ __forceinline__ void store_relaxed_sys(uint64_t* p, uint64_t v) {
+     asm volatile("st.relaxed.sys.global.u64 [%0], %1;" ::"l"(p), "l"(v) : "memory");
+ }
+ 
++__device__ __forceinline__ unsigned atom_add_acq_rel_sys(unsigned* p, unsigned v) {
++    unsigned old;
++    asm volatile("atom.acq_rel.sys.global.add.u32 %0, [%1], %2;" : "=r"(old) : "l"(p), "r"(v) : "memory");
++    return old;
++}
++
+ 
+ // v7 (TF_RDMA_PDL): wait for the kernel before this one (done, its memory visible), then let the next one launch
+ __device__ __forceinline__ void pdl_enter(int pdl) {
+@@ -67,14 +73,21 @@ extern "C" __global__ void __launch_bounds__(STAGE_THREADS) dsv41_rdma_stage(con
+                 if ((i & 1023) == 0 && load_sys(abort_word)) break;
+         s_seq = q;
+         // fence_mode 1: the size is written before this block's release below, so the publish needs no second fence
+-        if (fence_mode && blockIdx.x == 0) store_relaxed_sys(sizes + slot, (uint64_t)n4 * 16);
++        if (fence_mode == 1 && blockIdx.x == 0) store_relaxed_sys(sizes + slot, (uint64_t)n4 * 16);
+     }
+     __syncthreads();
+     const uint64_t q = s_seq;
+     const int slot = (int)(q % slots);
+     float4* dst = reinterpret_cast<float4*>(send_ring + (size_t)slot * max_bytes);
+     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += gridDim.x * blockDim.x) dst[i] = src[i];
+-    if (fence_mode) {
++    if (fence_mode == 2) {
++        // lean doorbell (TensorFold v1.4.0 roce_device.cuh): acq_rel.sys arrival atomic + release.sys doorbell
++        // avoids 17 __threadfence_system() (fence.sc.sys) barriers per gather across 83+ gathers/round
++        __syncthreads();
++        if (threadIdx.x == 0) {
++            s_last = (gridDim.x == 1) || (atom_add_acq_rel_sys(staged, 1u) == gridDim.x - 1);
++        }
++    } else if (fence_mode == 1) {
+         // the barrier orders every thread's stores before thread 0's system fence (a release for the whole block, as
+         // NCCL publishes its proxy FIFO), then the counter
+         __syncthreads();
+@@ -89,15 +102,22 @@ extern "C" __global__ void __launch_bounds__(STAGE_THREADS) dsv41_rdma_stage(con
+     }
+     __syncthreads();
+     if (threadIdx.x == 0 && s_last) {
+-        __threadfence_system();
+-        *staged = 0;
+-        *seq = q;
+-        if (fence_mode) {
+-            // the fence above acquired every block's release (data and size) and orders them before this strong store
+-            store_relaxed_sys(doorbell, q);
+-        } else {
+-            store_sys(sizes + slot, (uint64_t)n4 * 16);
++        if (fence_mode == 2) {
++            *staged = 0;
++            *seq = q;
++            store_relaxed_sys(sizes + slot, (uint64_t)n4 * 16);
+             store_sys(doorbell, q);
++        } else {
++            __threadfence_system();
++            *staged = 0;
++            *seq = q;
++            if (fence_mode == 1) {
++                // the fence above acquired every block's release (data and size) and orders them before this strong store
++                store_relaxed_sys(doorbell, q);
++            } else {
++                store_sys(sizes + slot, (uint64_t)n4 * 16);
++                store_sys(doorbell, q);
++            }
+         }
+         if (probe) {
+             probe[0] += now_ns() - t0;
+diff --git a/zig/src/families/dsv41/draft.zig b/zig/src/families/dsv41/draft.zig
+index 65751b6..ed15cb8 100644
+--- a/zig/src/families/dsv41/draft.zig
++++ b/zig/src/families/dsv41/draft.zig
+@@ -664,8 +664,18 @@ pub fn passSteps(n_streams: usize, slots: usize, drafts: usize, round_rows: usiz
+     return @max(1, @min(block, s));
+ }
+ 
+-/// The served ROUND_MS table (TF_DS_ROUND_MS unset): a round's forward ms by its rows, and DRAFT_MS.
+-pub const round_ms = [_]f64{ 30.0, 35.2, 39.9, 44.9, 48.6, 52.1, 55.6, 59.1, 62.7, 66.3, 69.6, 72.9, 75.5, 78.2, 81.3, 84.4, 87.5, 90.6, 93.7, 96.8, 99.9, 103.0, 106.1, 109.2 };
++/// The served ROUND_MS table (TF_DS_ROUND_MS unset): full 64-row GB10 TP2 measured curve (from KIT v0.7.5),
++/// preventing the 24-row clamp bug when ROUND_ROWS > 24.
++pub const round_ms = [_]f64{
++    30.0,  35.2,  39.9,  44.9,  48.6,  52.1,  55.6,  59.1,
++    62.7,  66.3,  69.6,  72.9,  75.5,  78.2,  81.3,  84.4,
++    87.5,  90.6,  93.7,  96.8,  99.9,  103.0, 106.1, 109.2,
++    112.2, 115.3, 122.0, 123.9, 125.5, 127.2, 130.5, 134.6,
++    138.8, 142.9, 145.9, 148.2, 150.6, 152.9, 155.3, 157.6,
++    160.0, 162.3, 164.7, 167.0, 169.4, 171.7, 174.1, 176.4,
++    179.0, 181.6, 184.2, 186.9, 189.5, 192.1, 194.7, 197.3,
++    199.9, 202.5, 205.1, 207.8, 210.4, 213.0, 215.6, 218.2,
++};
+ pub const draft_ms: f64 = 3.5;
+ 
+ extern "c" fn exp(x: f64) f64;
+diff --git a/zig/src/families/dsv41/model.zig b/zig/src/families/dsv41/model.zig
+index a7daaf0..6ddbfca 100644
+--- a/zig/src/families/dsv41/model.zig
++++ b/zig/src/families/dsv41/model.zig
+@@ -41,9 +41,16 @@ pub const chunk_rows = 2048;
+ pub const max_streams = draft.max_streams;
+ /// The pool's streams when unset (--parallel 4).
+ pub const max_streams_default = draft.default_streams;
+-/// The RDMA ring's slot (the served 4.25 MiB: a 16-row round's logits half fits).
++/// The RDMA ring's default slot (the served 4.25 MiB: a 16-row round's logits half fits).
+ pub const ring_bytes = 4456448;
+ 
++/// Dynamic RDMA ring slot size for `round_rows` and per-rank LM head width `head_cols`: keeps R=18..48 LM Head
++/// gathers on the RoCE ring instead of silently falling back to NCCL past 4.25 MiB.
++pub fn ringBytesFor(round_rows: usize, head_cols: usize) usize {
++    const head_bytes = std.mem.alignForward(usize, round_rows * head_cols * 4, 4096);
++    return @max(ring_bytes, head_bytes);
++}
++
+ pub const Options = struct {
+     model_dir: []const u8, // config.json
+     cache_dir: []const u8, // the lane's per-rank weight file (TF_DS_RANK_CACHE)
+@@ -291,7 +298,9 @@ pub const Model = struct {
+             var devices: std.ArrayList([]const u8) = .empty;
+             var it = std.mem.splitScalar(u8, list, ',');
+             while (it.next()) |dev| try devices.append(a, dev);
+-            m.ring = try openRing(gpa, d, try rdma.Kernels.load(m.rdma_mod.?), devices.items, o.rank, &m.comm, m.stream);
++            const rbytes = ringBytesFor(o.round_rows, m.w.head.n);
++            if (rbytes > ring_bytes) std.log.info("dsv41 rdma: slot expanded to {d} KiB for {d}-row rounds (keeps LM head on RoCE)", .{ rbytes >> 10, o.round_rows });
++            m.ring = try openRingFor(gpa, d, try rdma.Kernels.load(m.rdma_mod.?), devices.items, o.rank, &m.comm, m.stream, rbytes);
+         }
+         errdefer if (m.ring) |r| r.destroy(gpa);
+         errdefer if (m.rdma_mod) |*x| x.unload();
+@@ -601,8 +610,12 @@ pub const Model = struct {
+     /// TP2's RDMA ring for the decode gathers: created on both ranks, the queue-pair infos exchanged over NCCL,
+     /// connected, and started once both are (an all-gather as the barrier).
+     pub fn openRing(gpa: std.mem.Allocator, d: *const cuda.Driver, k: rdma.Kernels, devices: []const []const u8, rank: u32, comm: *const comm_mod.Comm, stream: cuda.Stream) !*rdma.Ring {
++        return openRingFor(gpa, d, k, devices, rank, comm, stream, ring_bytes);
++    }
++
++    pub fn openRingFor(gpa: std.mem.Allocator, d: *const cuda.Driver, k: rdma.Kernels, devices: []const []const u8, rank: u32, comm: *const comm_mod.Comm, stream: cuda.Stream, max_bytes: usize) !*rdma.Ring {
+         if (comm.world != 2) return error.NotTwoRanks;
+-        const r = try rdma.Ring.create(gpa, d, k, devices, rank, 2, .{ .max_bytes = ring_bytes, .gid_index = try rdma_env.servedGidIndex(), .ack_timeout = try rdma_env.servedAckTimeout(), .cpu = rdma_env.proxyCpus()[0] });
++        const r = try rdma.Ring.create(gpa, d, k, devices, rank, 2, .{ .max_bytes = max_bytes, .gid_index = try rdma_env.servedGidIndex(), .ack_timeout = try rdma_env.servedAckTimeout(), .fast_doorbell = rdma.fastDoorbellEnv(), .cpu = rdma_env.proxyCpus()[0] });
+         errdefer r.destroy(gpa);
+         const per = @sizeOf(rdma.Info);
+         const mine = [2]rdma.Info{ r.info(0), r.info(1) };
+@@ -1520,3 +1533,12 @@ test "pickWindow: --context wins and must match TF_DS_WINDOW; a follower takes T
+     try std.testing.expectEqual(@as(?usize, 2101248), try Model.pickWindow(null, 2101248, "9999999")); // never past the pool
+     try std.testing.expectEqual(@as(?usize, null), try Model.pickWindow(null, 2101248, null));
+ }
++
++test "ringBytesFor expands past 4.25 MiB only when round_rows > 17" {
++    try std.testing.expectEqual(@as(usize, ring_bytes), ringBytesFor(16, 64640));
++    try std.testing.expectEqual(@as(usize, ring_bytes), ringBytesFor(17, 64640));
++    try std.testing.expectEqual(@as(usize, 6205440), ringBytesFor(24, 64640));
++    try std.testing.expectEqual(@as(usize, 8273920), ringBytesFor(32, 64640));
++    try std.testing.expectEqual(@as(usize, 12410880), ringBytesFor(48, 64640));
++    try std.testing.expectEqual(@as(usize, 64), draft.round_ms.len);
++}
+diff --git a/zig/src/families/dsv41/rdma.zig b/zig/src/families/dsv41/rdma.zig
+index 3490ce0..719cfe6 100644
+--- a/zig/src/families/dsv41/rdma.zig
++++ b/zig/src/families/dsv41/rdma.zig
+@@ -108,10 +108,17 @@ pub const Settings = struct {
+     own_early: bool = true,
+     unroll: bool = true,
+     fence: bool = true,
++    fast_doorbell: bool = true, // TF_DS_RDMA_FAST (default 1): fence_mode 2 lean acq_rel.sys doorbell
+     probing: bool = false,
+     cpu: ?u16 = null, // the proxy thread's CPU (TF_DS_RDMA_CPUS), else the affinity it inherits
+ };
+ 
++/// TF_DS_RDMA_FAST: lean acq_rel.sys doorbell (default true; "0" falls back to fence_mode 1).
++pub fn fastDoorbellEnv() bool {
++    const v = std.c.getenv("TF_DS_RDMA_FAST") orelse return true;
++    return !std.mem.eql(u8, std.mem.span(v), "0");
++}
++
+ /// What the other side's queue pairs toward this rank need (a device each), and where this rank's receive ring is.
+ pub const Info = extern struct {
+     devices: u32,
+@@ -731,7 +738,8 @@ pub const Ring = struct {
+         a.add(r.probe());
+         a.add(r.metaDev(r.abortWord()));
+         a.add(r.scalar(8));
+-        a.add(@as(c_int, @intFromBool(r.s.fence)));
++        const fm: c_int = if (!r.s.fence) 0 else if (r.s.fast_doorbell) 2 else 1;
++        a.add(fm);
+         a.add(own);
+         a.add(@as(c_int, @intCast(own_row4)));
+         a.add(@as(c_longlong, @intCast(own_stride4)));

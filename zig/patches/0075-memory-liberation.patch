@@ -1,0 +1,536 @@
+diff --git a/zig/src/families/dsv41/draft.zig b/zig/src/families/dsv41/draft.zig
+index 5ac250b..65751b6 100644
+--- a/zig/src/families/dsv41/draft.zig
++++ b/zig/src/families/dsv41/draft.zig
+@@ -160,6 +160,7 @@ pub const Drafter = struct {
+     topk: usize,
+     slots_moe: usize, // the MoE's slots a row: top-k routed and the shared expert
+     taps_w: usize, // the taps' row width: taps * D
++    max_r: usize, // allocated row capacity: min(max_rows, streams * n)
+     // the pass's index rows (int64, max_rows a row: ids, positions, window positions, ring bases, zeros, -1), bidx
+     // [max_rows, n] (each row's stream's block rows; a single-split pass's padded to 16 columns of -1), wlo int64 [1] =
+     // 0 (Model._zero)
+@@ -237,13 +238,19 @@ pub const Drafter = struct {
+     /// Every buffer for passes of up to max_rows rows and absorbs of up to a ring of rows; the Markov loop's cached
+     /// bias rows (Markov.fill, at load as served) for rank s.rank of s.world.
+     pub fn init(e: *const Engine, a: *prompt.Arena, sp: plan.Split) !Drafter {
++        return initFor(e, a, sp, max_streams);
++    }
++
++    /// As init(), sizing activation scratch to `streams` concurrent streams instead of hardcoded max_streams (16),
++    /// and omitting the prompt-expert scratch dr.xs when streams * block < 64.
++    pub fn initFor(e: *const Engine, a: *prompt.Arena, sp: plan.Split, streams: usize) !Drafter {
+         const c = e.c;
+         const ds = e.w.dspark orelse return error.NoDrafter;
+         if (ds.blocks.len > max_stages or c.dspark_block > max_block or c.dspark_block == 0) return error.DrafterTooLarge;
+         const d = c.hidden;
+         const hc = c.hc;
+         const hd = c.head_dim;
+-        const R = max_rows;
++        const R = @min(max_rows, @max(streams, 1) * c.dspark_block);
+         const b0 = ds.blocks[0];
+         const hl = b0.wq_b.n / hd; // the blocks' heads (TP2's on a 2D node too: TP2 inside the pair)
+         var dr: Drafter = undefined;
+@@ -253,11 +260,12 @@ pub const Drafter = struct {
+         dr.topk = c.draft_top_k;
+         dr.slots_moe = c.draft_top_k + 1;
+         dr.taps_w = c.dspark_taps.slice().len * d;
++        dr.max_r = R;
+         dr.streams = 0;
+         dr.steps = 0;
+         dr.graphs = null;
+-        dr.rows = try a.take(6 * R * 8);
+-        dr.bidx = try a.take(R * pick_pad * 8);
++        dr.rows = try a.take(6 * max_rows * 8);
++        dr.bidx = try a.take(max_rows * pick_pad * 8);
+         dr.wlo = try a.take(8);
+         try prompt.fill(e, dr.wlo, 0, 8);
+         dr.h = try a.take(R * hc * d * 2);
+@@ -297,7 +305,7 @@ pub const Drafter = struct {
+         dr.gm = try a.take(e.world * R * d * 4);
+         // Model._moe_scratch(("moe", top-k + 1, the stages' experts, decode)): one decode scratch of their own
+         dr.xsd = try prompt.decodeScratch(e, a, b0.experts, dr.slots_moe);
+-        {
++        if (R >= exl3_experts.exact_rows) {
+             const ex = b0.experts;
+             const sz = exl3_experts.Scratch.sizes(R, dr.slots_moe, ex.dims, ex.width, ex.count);
+             dr.xs.rows = R;
+@@ -305,6 +313,8 @@ pub const Drafter = struct {
+             inline for (.{ "xg", "xu", "xd", "z", "no_y", "ids", "count", "counts", "members", "work_gu", "work_d" }, 0..) |f, j| {
+                 @field(dr.xs, f) = try a.take(sz[j]);
+             }
++        } else {
++            dr.xs = std.mem.zeroes(exl3_experts.Scratch);
+         }
+         dr.xc = try a.take(R * d * 2);
+         dr.xn = try a.take(R * d * 2);
+@@ -439,7 +449,7 @@ pub const Drafter = struct {
+         const N = tokens.len;
+         const n = dr.n;
+         const R = N * n;
+-        if (N == 0 or N > max_streams or R > max_rows or q0.len != N or slots.len != N) return notPorted(@src());
++        if (N == 0 or N > max_streams or R > dr.max_r or q0.len != N or slots.len != N) return notPorted(@src());
+         if (steps == 0 or steps > n) return error.BadDraftPass;
+         // _body's index rows: ids [token, noise ...], positions q0 + j, window positions q0 - 1, ring bases
+         var hv: [6 * max_rows]i64 = @splat(0);
+diff --git a/zig/src/families/dsv41/model.zig b/zig/src/families/dsv41/model.zig
+index 2c2c5a4..552f2d6 100644
+--- a/zig/src/families/dsv41/model.zig
++++ b/zig/src/families/dsv41/model.zig
+@@ -184,6 +184,7 @@ pub const Model = struct {
+         const idx_split_env = std.c.getenv("TF_DS_IDX_SPLIT"); // every rank alike
+         prompt.idx_split = if (idx_split_env) |v| std.mem.eql(u8, std.mem.span(v), "1") else true;
+         prompt.idx_split_min_comp = if (idx_split_env != null) 0 else 65536;
++        prompt.aliasEnv(); // TF_DS_PROMPT_ALIAS: this rank's memory only
+         m.spans = .empty;
+         m.img_buf = null;
+         m.host = std.heap.ArenaAllocator.init(gpa);
+@@ -371,7 +372,7 @@ pub const Model = struct {
+             r.* = try m.arena.take(m.streams * m.eng.ringBytes());
+             try d.check(d.api.cuMemsetD8Async(r.*, 0, m.streams * m.eng.ringBytes(), m.stream.handle), "cuMemsetD8Async");
+         }
+-        m.rd = try round.Round.init(&m.eng, &m.arena, a, m.request_cap);
++        m.rd = try round.Round.initAliased(&m.eng, &m.arena, a, m.request_cap, &m.ch);
+         if (m.kvs != null) try m.rd.useShard(&m.eng, &m.arena, a);
+         m.amax = try m.arena.take(round.max_rows * 4);
+         m.cand = try m.arena.take(round.max_rows * (sampling.max_candidates * 12 + 4));
+@@ -380,7 +381,7 @@ pub const Model = struct {
+         if (o.prefetch) try m.rd.usePrefetch(&m.eng);
+         if (o.drafts) {
+             m.dpool = try draft.Pool.init(&m.eng, &m.arena, m.streams);
+-            m.dr = try draft.Drafter.init(&m.eng, &m.arena, sp);
++            m.dr = try draft.Drafter.initFor(&m.eng, &m.arena, sp, m.streams);
+             if (o.graphs) {
+                 m.pgraphs = draft.PassGraphs.init(gpa);
+                 m.dr.?.graphs = &m.pgraphs.?;
+diff --git a/zig/src/families/dsv41/prompt.zig b/zig/src/families/dsv41/prompt.zig
+index d77e94b..cf7285e 100644
+--- a/zig/src/families/dsv41/prompt.zig
++++ b/zig/src/families/dsv41/prompt.zig
+@@ -109,6 +109,45 @@ pub const Arena = struct {
+     }
+ };
+ 
++/// TF_DS_PROMPT_ALIAS's shared regions (Chunk.init): each member's field, its region and its bytes as its own take
++/// would take them; place() takes each region once at its largest member's bytes and points every member at its start.
++/// Off: every member's own take, in the served order (the same pieces at the same places).
++const Regions = struct {
++    on: bool,
++    size: [5]usize = @splat(0),
++    base: [5]u64 = @splat(0),
++    at: [32]*u64 = undefined,
++    of: [32]u8 = undefined,
++    n: usize = 0,
++    used: usize = 0, // the members' bytes
++
++    fn take(r: *Regions, a: *Arena, g: u8, p: *u64, bytes: usize) !void {
++        if (!r.on) {
++            p.* = try a.take(bytes);
++            return;
++        }
++        if (r.n == r.at.len) return error.TooManySharedBuffers;
++        r.size[g] = @max(r.size[g], bytes);
++        r.at[r.n] = p;
++        r.of[r.n] = g;
++        r.n += 1;
++        r.used += bytes;
++        p.* = 0;
++    }
++
++    fn place(r: *Regions, a: *Arena) !void {
++        if (!r.on) return;
++        var total: usize = 0;
++        for (r.size, &r.base) |s, *b| {
++            if (s == 0) continue;
++            b.* = try a.take(s);
++            total += s;
++        }
++        for (r.at[0..r.n], r.of[0..r.n]) |p, g| p.* = r.base[g];
++        std.log.info("the prompt pass's scratch: {d} buffers of {d} MiB in shared regions of {d} MiB (TF_DS_PROMPT_ALIAS)", .{ r.n, r.used >> 20, total >> 20 });
++    }
++};
++
+ /// A RoPE kind's tables on the device: cos, sin fp32 [rows, rope_dim / 2] (ops.RopeTables' rows).
+ pub const Rope = struct { cos: u64, sin: u64 };
+ 
+@@ -285,6 +324,9 @@ pub const Chunk = struct {
+     sf_cum: u64 = 0,
+     sf_cum_rows: usize = 0,
+     sf_sums: u64 = 0,
++    // TF_DS_PROMPT_ALIAS: the five shared regions' bases and byte sizes (used by Round.initAliased to reuse idle prompt scratch)
++    alias_reg: [5]u64 = @splat(0),
++    alias_sz: [5]usize = @splat(0),
+ 
+     /// Every buffer for `cap` rows from `a`, the compressed layers' for chunks ending by position `tokens`; the scratch
+     /// the served build zeros (or fills with -1) is set the same.
+@@ -299,6 +341,23 @@ pub const Chunk = struct {
+         const o_lora = l0.wo_a[0].n;
+         const ex = l0.experts;
+         const sl = e.slots();
++        // TF_DS_PROMPT_ALIAS: the large scratch in five regions (bertholomus 3b902fd21), a region's members never
++        // live at once, each written whole by its own launches before a read:
++        //   0: ekg, xs.z, ws.w, cand, gm, ga, score, xf
++        //   1: ek, keys, pool, taps
++        //   2: xs.xg, xs.xd, kv, o, pa, pm, pidx, iq
++        //   3: xs.xu, q, u
++        //   4: ws.xh, iq4
++        const use_alias = alias and e.two == null;
++        if (use_alias) {
++            var last: usize = 0; // the last indexer or Engram layer: the taps come after it
++            for (e.w.layers, 0..) |lay, li| {
++                if (lay.engram_wkv != null and li >= c.candidate_source) return error.PromptAliasLayers;
++                if (lay.idx_wq_b != null or lay.engram_wkv != null) last = li;
++            }
++            for (c.dspark_taps.slice()) |li| if (li <= last) return error.PromptAliasLayers;
++        }
++        var rg: Regions = .{ .on = use_alias };
+         var ch: Chunk = undefined;
+         ch.spans = &.{};
+         ch.img_rows = 0;
+@@ -309,6 +368,8 @@ pub const Chunk = struct {
+         ch.sf_cum = 0;
+         ch.sf_cum_rows = 0;
+         ch.sf_sums = 0;
++        ch.alias_reg = @splat(0);
++        ch.alias_sz = @splat(0);
+         ch.cap = cap;
+         ch.n = 0;
+         ch.start = 0;
+@@ -329,13 +390,13 @@ pub const Chunk = struct {
+         ch.qa = try a.take(cap * l0.wq_a.n * 2);
+         ch.y = try a.take(cap * hd * 2);
+         ch.qr = try a.take(cap * l0.wq_a.n * 2);
+-        ch.q = try a.take(cap * hl * hd * 2);
++        try rg.take(a, 3, &ch.q, cap * hl * hd * 2);
+         ch.wsrc = try a.take((c.window - 1 + cap) * hd * 2);
+         ch.wlo = try a.take(8);
+-        ch.o = try a.take(cap * hl * hd * 2);
+-        ch.u = try a.take(cap * groups * o_lora * 2);
+-        ch.pa = try a.take(cap * d * 4);
+-        ch.ga = try a.take(e.world * cap * d * 4);
++        try rg.take(a, 2, &ch.o, cap * hl * hd * 2);
++        try rg.take(a, 3, &ch.u, cap * groups * o_lora * 2);
++        try rg.take(a, 2, &ch.pa, cap * d * 4);
++        try rg.take(a, 0, &ch.ga, e.world * cap * d * 4);
+         ch.neg = try a.take(cap * 8);
+         ch.ring_idx = try a.take((c.window + ring_extra) * 8);
+         ch.rslot = try a.take(ring_extra * 8);
+@@ -343,15 +404,15 @@ pub const Chunk = struct {
+         ch.pl_ = try a.take(ring_extra * hl * tri_attn.attn_splits * 4);
+         ch.po_ = try a.take(ring_extra * hl * tri_attn.attn_splits * hd * 4);
+         ch.invalid = try a.take(4);
+-        ch.xf = try a.take(cap * d * 4);
++        try rg.take(a, 0, &ch.xf, cap * d * 4);
+         ch.gate_f = try a.take(c.experts * d * 4);
+         ch.logits = try a.take(cap * c.experts * 4);
+         ch.pick = try a.take(cap * sl * 4);
+         ch.wts = try a.take(cap * sl * 4);
+         ch.pick_vl = try a.take(cap * sl * 4);
+         ch.wts_vl = try a.take(cap * sl * 4);
+-        ch.pm = try a.take(cap * d * 4);
+-        ch.gm = try a.take(e.world * cap * d * 4);
++        try rg.take(a, 2, &ch.pm, cap * d * 4);
++        try rg.take(a, 0, &ch.gm, e.world * cap * d * 4);
+         // compressed layers: the smallest ratio sets the most compressed entries a row can see
+         var min_ratio: usize = 0;
+         for (e.w.layers) |lay| {
+@@ -368,16 +429,16 @@ pub const Chunk = struct {
+             ch.groups = try a.take(cap * 8);
+             ch.gpos = try a.take(cap * 8);
+             ch.raw_idx = try a.take(raw_rows * 8);
+-            ch.iq = try a.take(cap * ih * 2);
+-            ch.iq4 = try a.take(cap * ih * 2);
++            try rg.take(a, 2, &ch.iq, cap * ih * 2);
++            try rg.take(a, 4, &ch.iq4, cap * ih * 2);
+             ch.wl = try a.take(cap * c.index_heads * 4);
+             ch.iw = try a.take(cap * c.index_heads * 2);
+             ch.vis = try a.take(cap * 8);
+             ch.vis_blk = try a.take(cap * 8);
+             // the indexer's row blocks keep rows * n_comp under 2^24 (model.py rb), so their keys under key_elems
+             const ke: usize = @min(cap * ch.max_comp, key_elems); // (typed: @min with a comptime bound narrows)
+-            ch.keys = try a.take(ke * 8);
+-            ch.score = try a.take(ke * 4);
++            try rg.take(a, 1, &ch.keys, ke * 8);
++            try rg.take(a, 0, &ch.score, ke * 4);
+             ch.tmax = try a.take((ke / tri_index.tile + cap) * 8);
+             ch.cidx = try a.take(cap * c.index_topk * 8);
+             ch.ktop = try a.take(cap * c.index_topk * 8);
+@@ -386,9 +447,9 @@ pub const Chunk = struct {
+             const cb = c.candidate_block;
+             ch.pool_ms = (ch.max_comp + cb - 1) / cb;
+             if (ch.pool_ms > c.candidate_blocks) {
+-                ch.pool = try a.take(cap * ch.pool_ms);
++                try rg.take(a, 1, &ch.pool, cap * ch.pool_ms);
+                 ch.bmax = try a.take(@max(16 * ch.pool_ms, key_elems / cb + cap) * 4);
+-                ch.pidx = try a.take(cap * c.candidate_blocks * 8);
++                try rg.take(a, 2, &ch.pidx, cap * c.candidate_blocks * 8);
+             }
+             ch.every = try a.take(cap * 8);
+             {
+@@ -399,26 +460,26 @@ pub const Chunk = struct {
+                 try e.s.synchronize(); // (the host copy is freed next)
+             }
+             if (tri_index.prunes(ch.max_comp, c.index_topk)) {
+-                ch.pbufs = .{ .tpos = try a.take(pruned_rows * c.index_topk * 8), .cand = try a.take(pruned_rows * c.index_topk * tri_index.tile * 8), .every = ch.every };
++                ch.pbufs = .{ .tpos = try a.take(pruned_rows * c.index_topk * 8), .cand = 0, .every = ch.every };
++                try rg.take(a, 0, &ch.pbufs.cand, pruned_rows * c.index_topk * tri_index.tile * 8);
+             }
+         }
+         for (e.w.layers) |lay| {
+             const ew = lay.engram_wkv orelse continue;
+             const en = if (e.two) |t| t.engramWidth() else ew.n; // the summed projection's width (2D: both pairs')
+             ch.eb = try a.take(cap * ew.k * 2);
+-            ch.ek = try a.take(cap * ew.n * 4);
+-            ch.ekg = try a.take(e.world * cap * en * 4);
+-            ch.kv = try a.take(cap * en * 2);
++            try rg.take(a, 1, &ch.ek, cap * ew.n * 4);
++            try rg.take(a, 0, &ch.ekg, e.world * cap * en * 4);
++            try rg.take(a, 2, &ch.kv, cap * en * 2);
+             break;
+         }
+         const sz = exl3_experts.Scratch.sizes(cap, sl, ex.dims, ex.width, ex.count);
+-        var xs: exl3_experts.Scratch = undefined;
+-        xs.rows = cap;
+-        xs.slots = sl;
++        ch.xs.rows = cap;
++        ch.xs.slots = sl;
++        const shared = [_]?u8{ 2, 3, 2, 0, null, null, null, null, null, null, null }; // xg, xu, xd, z: the regions'
+         inline for (.{ "xg", "xu", "xd", "z", "no_y", "ids", "count", "counts", "members", "work_gu", "work_d" }, 0..) |f, j| {
+-            @field(xs, f) = try a.take(sz[j]);
++            if (shared[j]) |g| try rg.take(a, g, &@field(ch.xs, f), sz[j]) else @field(ch.xs, f) = try a.take(sz[j]);
+         }
+-        ch.xs = xs;
+         ch.xsd = try decodeScratch(e, a, ex, sl);
+         ch.gl = try a.take(16 * (d / 256) * c.experts * 4);
+         // prefill.Workspace: the largest prompt GEMM's rotated input and W_q (fp16) over every layer, and the Hadamard
+@@ -444,7 +505,10 @@ pub const Chunk = struct {
+                 if (l.plain != 0) max_plain_n = @max(max_plain_n, l.n);
+             }
+         }
+-        ch.ws = .{ .xh = try a.take(cap * max_xk * 2), .w = try a.take(max_kn * 2), .h = try a.take(128 * 128 * 2) };
++        ch.ws = .{ .xh = 0, .w = 0, .h = 0 };
++        try rg.take(a, 4, &ch.ws.xh, cap * max_xk * 2);
++        try rg.take(a, 0, &ch.ws.w, max_kn * 2);
++        ch.ws.h = try a.take(128 * 128 * 2);
+         ch.blas_ws = try a.take(cublas.Blas.workspace_bytes);
+         // a plain (mixed pack) linear's fp32 output: its bf16 result, then ops.toF32
+         ch.plain_tmp = try a.take(@max(cap * max_plain_n * 2, 1));
+@@ -478,10 +542,14 @@ pub const Chunk = struct {
+             max_gz = @max(max_gz, exl3_linear.zFloats(kv[0..ds.blocks.len], 128));
+             try addLinear(e, &ch, a, ds.main_proj, &max_gk, &max_gz);
+         }
+-        ch.taps = try a.take(@max(c.dspark_taps.slice().len, 1) * cap * d * 2);
++        try rg.take(a, 1, &ch.taps, @max(c.dspark_taps.slice().len, 1) * cap * d * 2);
+         ch.gxh = try a.take(128 * max_gk * 2);
+         ch.gz = try a.take(@max(max_gz, 1) * 4);
++        try rg.place(a);
++        ch.alias_reg = rg.base;
++        ch.alias_sz = rg.size;
+         // the scratch as experts.py makes it: zeros, the member lists -1
++        const xs = ch.xs;
+         for ([_]u64{ xs.xg, xs.xu, xs.xd, xs.z, xs.no_y, xs.ids, xs.count, xs.counts }, [_]usize{ sz[0], sz[1], sz[2], sz[3], sz[4], sz[5], sz[6], sz[7] }) |p, n| try fill(e, p, 0, n);
+         try fill32(e, xs.members, 0xffffffff, sz[8] / 4);
+         try fill(e, ch.neg, 0xff, cap * 8);
+@@ -915,6 +983,17 @@ pub var replay_floor = false;
+ pub var idx_split = true;
+ pub var idx_split_min_comp: usize = 65536;
+ 
++/// TF_DS_PROMPT_ALIAS=1 (model.zig and layer_main.zig read it; unset or 0: as served): the prompt pass's large
++/// scratch in five shared regions (Chunk.init), ~1.6 GiB less a rank at 2,048 rows (and ~2.7 GiB less at 4,096 rows),
++/// plus ~208-400 MiB of decode Round scratch aliased onto idle regions. Every launch reads the exact same bytes.
++pub var alias = false;
++
++pub fn aliasEnv() void {
++    const v = std.c.getenv("TF_DS_PROMPT_ALIAS") orelse return;
++    alias = std.mem.eql(u8, std.mem.span(v), "1");
++    if (alias) std.log.info("the prompt pass's scratch in shared regions (TF_DS_PROMPT_ALIAS)", .{});
++}
++
+ /// attention_k: the partial pa [n, D] fp32 of this rank's heads; the chunk's keys go into the layer's window ring
+ /// (bf16 [window + RING_EXTRA, head_dim]). A compressed layer also attends to its kv source's latents the indexer picks
+ /// (a kv source first compresses the chunk into them). `floor`: no window key before this position.
+@@ -1794,3 +1873,20 @@ test "the indexer's row blocks are whole 16-row multiples, so every block's view
+     // a chunk that fits in one block is one block, whatever its size
+     try std.testing.expectEqual(@as(usize, 100), indexRowBlock(100, 10));
+ }
++
++test "Regions tracks max size per group and total member bytes" {
++    var rg: Regions = .{ .on = true };
++    var p0: u64 = 1;
++    var p1: u64 = 1;
++    var p2: u64 = 1;
++    var dummy: Arena = undefined;
++    try rg.take(&dummy, 0, &p0, 100);
++    try rg.take(&dummy, 0, &p1, 256);
++    try rg.take(&dummy, 2, &p2, 64);
++    try std.testing.expectEqual(@as(usize, 3), rg.n);
++    try std.testing.expectEqual(@as(usize, 256), rg.size[0]);
++    try std.testing.expectEqual(@as(usize, 0), rg.size[1]);
++    try std.testing.expectEqual(@as(usize, 64), rg.size[2]);
++    try std.testing.expectEqual(@as(usize, 420), rg.used);
++    try std.testing.expectEqual(@as(u64, 0), p0);
++}
+diff --git a/zig/src/families/dsv41/round.zig b/zig/src/families/dsv41/round.zig
+index 95c72d1..a4bc646 100644
+--- a/zig/src/families/dsv41/round.zig
++++ b/zig/src/families/dsv41/round.zig
+@@ -252,6 +252,13 @@ pub const Round = struct {
+     po2: u64 = 0,
+ 
+     pub fn init(e: *const Engine, a: *prompt.Arena, gpa: std.mem.Allocator, pool_cap: usize) !Round {
++        return initAliased(e, a, gpa, pool_cap, null);
++    }
++
++    /// As init(), reusing idle Chunk shared regions (TF_DS_PROMPT_ALIAS=1) for rd.keys, rd.score and rd.pbufs.cand.
++    /// Safe because Round.forward() and prompt fillChunk() never run concurrently, their contents never carry over,
++    /// and the three regions are disjoint with fixed addresses allocated before any CUDA graph capture.
++    pub fn initAliased(e: *const Engine, a: *prompt.Arena, gpa: std.mem.Allocator, pool_cap: usize, ch: ?*const Chunk) !Round {
+         const c = e.c;
+         const w = e.w;
+         const R = e.round_rows;
+@@ -326,8 +333,23 @@ pub const Round = struct {
+         rd.iq = try a.take(R * c.index_heads * c.index_head_dim * 2);
+         rd.iq4 = try a.take(R * c.index_heads * c.index_head_dim * 2);
+         rd.iw = try a.take(R * c.index_heads * 2);
+-        rd.keys = try a.take(R * nb_max * 8);
+-        rd.score = try a.take(R * nb_max * 4);
++        const keys_bytes = R * nb_max * 8;
++        const score_bytes = R * nb_max * 4;
++        const cand_bytes = R * c.index_topk * tri_index.tile * 8;
++        var aliased_bytes: usize = 0;
++        if (ch) |ck| {
++            if (prompt.alias and ck.alias_reg[0] != 0 and ck.alias_sz[0] >= keys_bytes) {
++                rd.keys = ck.alias_reg[0];
++                aliased_bytes += keys_bytes;
++            } else rd.keys = try a.take(keys_bytes);
++            if (prompt.alias and ck.alias_reg[1] != 0 and ck.alias_sz[1] >= score_bytes) {
++                rd.score = ck.alias_reg[1];
++                aliased_bytes += score_bytes;
++            } else rd.score = try a.take(score_bytes);
++        } else {
++            rd.keys = try a.take(keys_bytes);
++            rd.score = try a.take(score_bytes);
++        }
+         rd.cand = try a.take(R * (nb_max / c.candidate_block + 1));
+         rd.bmax = try a.take(R * (nb_max / c.candidate_block + 1) * 4);
+         rd.pidx = try a.take(R * c.candidate_blocks * 8);
+@@ -336,7 +358,12 @@ pub const Round = struct {
+         rd.cidx = try a.take(R * c.index_topk * 8);
+         rd.ktop = try a.take(R * c.index_topk * 8);
+         rd.tmax = try a.take(R * (nb_max / tri_index.tile + 1) * 8);
+-        rd.pbufs = .{ .tpos = try a.take(R * c.index_topk * 8), .cand = try a.take(R * c.index_topk * tri_index.tile * 8), .every = try a.take(R * 8) };
++        const pbuf_cand = if (ch != null and prompt.alias and ch.?.alias_reg[2] != 0 and ch.?.alias_sz[2] >= cand_bytes) blk: {
++            aliased_bytes += cand_bytes;
++            break :blk ch.?.alias_reg[2];
++        } else try a.take(cand_bytes);
++        rd.pbufs = .{ .tpos = try a.take(R * c.index_topk * 8), .cand = pbuf_cand, .every = try a.take(R * 8) };
++        if (aliased_bytes > 0) std.log.info("decode round scratch: {d} MiB aliased onto idle prompt regions (TF_DS_PROMPT_ALIAS)", .{aliased_bytes >> 20});
+         {
+             // topk_select_pruned's `every`: a visible count past every tile position (torch.full, each call)
+             var ev: [max_rows]i64 = @splat(tri_index.every_vis);
+diff --git a/zig/src/families/dsv41/vision.zig b/zig/src/families/dsv41/vision.zig
+index ea82917..d9ca0e5 100644
+--- a/zig/src/families/dsv41/vision.zig
++++ b/zig/src/families/dsv41/vision.zig
+@@ -23,9 +23,16 @@ pub const Vision = struct {
+     m: *model.Model,
+     cfg: picture.Config = .{},
+     tower: vit.Tower,
+-    span: cuda.DeviceBuffer, // bf16 [max_span, 5120]: a picture's span rows
++    span: ?cuda.DeviceBuffer, // bf16 [max_span, 5120]: a picture's span rows (null when lazy)
+     scratch: cuda.DeviceBuffer, // the span's types and rows (Tower.spanRows)
+     pil: ?*pil.Pil = null, // the formats picture.zig does not decode (null: no python3 with Pillow here)
++    lazy: bool = true, // TF_DS_VISION_LAZY (default 1): free ~491 MiB ViT work+span between images
++
++    /// Whether lazy vision workspace reclamation is active (default true; TF_DS_VISION_LAZY=0 keeps eager reserve).
++    pub fn lazyEnv() bool {
++        const v = std.c.getenv("TF_DS_VISION_LAZY") orelse return true;
++        return !std.mem.eql(u8, std.mem.span(v), "0");
++    }
+ 
+     /// The tower on `m`'s stream (its exact kernels and cuBLAS handle, as the tower gate ran them), its weights from
+     /// the checkpoint, torch's attention cubin from the kit's vision/, and its workspace for the largest picture.
+@@ -37,15 +44,19 @@ pub const Vision = struct {
+         if (m.w.layers.len == 0 or m.w.layers[0].gate_b_vl == 0) return error.NoVisionKit; // (model.zig loads the bias)
+         const v = try gpa.create(Vision);
+         errdefer gpa.destroy(v);
+-        v.* = .{ .gpa = gpa, .m = m, .tower = undefined, .span = undefined, .scratch = undefined };
++        const lazy = lazyEnv();
++        v.* = .{ .gpa = gpa, .m = m, .tower = undefined, .span = null, .scratch = undefined, .lazy = lazy };
+         const d = m.ctx.d;
+         v.tower = try vit.Tower.open(gpa, io, d, m.stream, model_dir, cubin, cuda.kernels.dsv41_ops, &m.ex, &m.blas, m.ch.blas_ws);
+         errdefer v.tower.close();
+-        try v.tower.reserve(v.cfg.max_tokens * v.cfg.ratio * v.cfg.ratio, v.cfg.max_tokens);
+-        v.span = try cuda.DeviceBuffer.alloc(d, max_span * vit.model_dim * 2);
+-        errdefer v.span.free();
++        if (!lazy) {
++            try v.tower.reserve(v.cfg.max_tokens * v.cfg.ratio * v.cfg.ratio, v.cfg.max_tokens);
++            v.span = try cuda.DeviceBuffer.alloc(d, max_span * vit.model_dim * 2);
++        }
++        errdefer if (v.span) |*sp| sp.free();
+         v.scratch = try cuda.DeviceBuffer.alloc(d, max_span * 8 + 4096);
+         errdefer v.scratch.free();
++        if (lazy) std.log.info("vision: lazy workspace enabled (TF_DS_VISION_LAZY=1, ~491 MiB reclaimed while idle)", .{});
+         v.pil = pil.Pil.start(gpa, io) catch |err| blk: {
+             std.debug.print("{{\"vision\": \"no Pillow ({s}): images other than PNG are refused\"}}\n", .{@errorName(err)});
+             break :blk null;
+@@ -57,7 +68,7 @@ pub const Vision = struct {
+     pub fn close(v: *Vision) void {
+         if (v.pil) |p| p.stop(v.gpa);
+         v.scratch.free();
+-        v.span.free();
++        if (v.span) |*sp| sp.free();
+         v.tower.close();
+         v.gpa.destroy(v);
+     }
+@@ -128,15 +139,22 @@ pub const Vision = struct {
+         if (payload.len != header_bytes + n * vit.patch_in * 2 or g.spanTokens() > max_span) return error.BadImagePayload;
+         const body: []align(2) const u8 = @alignCast(payload[header_bytes..]);
+         const patches = std.mem.bytesAsSlice(u16, body);
+-        const at = try v.tower.encode(g, patches, null);
+-        try v.tower.spanRows(g, at, v.span.ptr, v.scratch.ptr);
+         const t = g.spanTokens();
+         const bytes = t * vit.model_dim * 2;
++        const d = v.m.ctx.d;
++        var tmp_span: ?cuda.DeviceBuffer = null;
++        defer if (tmp_span) |*sp| sp.free();
++        defer if (v.lazy) v.tower.releaseWork();
++        const span_ptr = if (v.span) |sp| sp.ptr else blk: {
++            tmp_span = try cuda.DeviceBuffer.alloc(d, bytes);
++            break :blk tmp_span.?.ptr;
++        };
++        const at = try v.tower.encode(g, patches, null);
++        try v.tower.spanRows(g, at, span_ptr, v.scratch.ptr);
+         try v.tower.stream.synchronize();
+         const from = out.items.len;
+         try out.resize(gpa, from + bytes);
+-        const d = v.m.ctx.d;
+-        try d.check(d.api.cuMemcpyDtoH_v2(out.items[from..].ptr, v.span.ptr, bytes), "cuMemcpyDtoH");
++        try d.check(d.api.cuMemcpyDtoH_v2(out.items[from..].ptr, span_ptr, bytes), "cuMemcpyDtoH");
+         return t;
+     }
+ };
+@@ -147,4 +165,5 @@ test "a payload's grid reads back" {
+     try std.testing.expectEqual(@as(u32, 11), std.mem.readInt(u32, buf[16..20], .little));
+     const g: picture.Grid = .{ .best_h = 462, .best_w = 644, .n_vit_h = 33, .n_vit_w = 46, .n_llm_h = 11, .n_llm_w = 16 };
+     try std.testing.expectEqual(@as(usize, 189), g.spanTokens());
++    try std.testing.expect(Vision.lazyEnv());
+ }
+diff --git a/zig/src/families/dsv41/vit.zig b/zig/src/families/dsv41/vit.zig
+index d564d57..c791119 100644
+--- a/zig/src/families/dsv41/vit.zig
++++ b/zig/src/families/dsv41/vit.zig
+@@ -243,6 +243,13 @@ pub const Tower = struct {
+         _ = try tw.ensure(n, l);
+     }
+ 
++    /// Release the transient encoding workspace back to CUDA so idle text/decode serving does not hold ~451 MiB.
++    pub fn releaseWork(tw: *Tower) void {
++        if (tw.work) |*w| w.free();
++        tw.work = null;
++        tw.work_rows = 0;
++    }
++
+     fn blocksFor(count: usize, per: usize) u32 {
+         return @intCast(@max(1, @min(65535, (count + per - 1) / per)));
+     }

@@ -1,0 +1,347 @@
+diff --git a/zig/src/families/dsv41/engram_aio.zig b/zig/src/families/dsv41/engram_aio.zig
+index e3e1997..c4813a4 100644
+--- a/zig/src/families/dsv41/engram_aio.zig
++++ b/zig/src/families/dsv41/engram_aio.zig
+@@ -72,14 +72,22 @@ pub const Aio = struct {
+     next_id: u64 = 1,
+     batches: std.AutoHashMapUnmanaged(u64, Batch) = .empty,
+     live: std.ArrayList([2]u64) = .empty, // (batch id, first read) in issue order
++    // Pre-allocated submission scratch reused across submitLocked() calls (zero heap churn on hot decode rounds)
++    cbs: []Iocb,
++    ptrs: []*Iocb,
+     mutex: std.Io.Mutex = .init,
+ 
+     /// The AIO context and a ring of `slots` bounce slots (8 KiB each); error.AioUnavailable when the kernel refuses.
+     pub fn init(gpa: std.mem.Allocator, io: std.Io, slots: usize) !*Aio {
+         const a = try gpa.create(Aio);
+         errdefer gpa.destroy(a);
+-        a.* = .{ .gpa = gpa, .io = io, .ring = try gpa.alignedAlloc(u8, .fromByteUnits(block), slots * slot), .slots = slots };
+-        errdefer gpa.free(a.ring);
++        const ring = try gpa.alignedAlloc(u8, .fromByteUnits(block), slots * slot);
++        errdefer gpa.free(ring);
++        const cbs = try gpa.alloc(Iocb, slots);
++        errdefer gpa.free(cbs);
++        const ptrs = try gpa.alloc(*Iocb, slots);
++        errdefer gpa.free(ptrs);
++        a.* = .{ .gpa = gpa, .io = io, .ring = ring, .slots = slots, .cbs = cbs, .ptrs = ptrs };
+         if (linux.errno(ioSetup(@intCast(@min(slots, 65536)), &a.ctx)) != .SUCCESS) return error.AioUnavailable;
+         return a;
+     }
+@@ -94,6 +102,8 @@ pub const Aio = struct {
+         while (it.next()) |b| a.freeBatch(b.*);
+         a.batches.deinit(a.gpa);
+         a.live.deinit(a.gpa);
++        a.gpa.free(a.ptrs);
++        a.gpa.free(a.cbs);
+         a.gpa.free(a.ring);
+         a.gpa.destroy(a);
+     }
+@@ -166,10 +176,8 @@ pub const Aio = struct {
+         errdefer a.gpa.free(skew);
+         const bytes = try a.gpa.alloc(usize, reads);
+         errdefer a.gpa.free(bytes);
+-        const cbs = try a.gpa.alloc(Iocb, reads);
+-        defer a.gpa.free(cbs);
+-        const ptrs = try a.gpa.alloc(*Iocb, reads);
+-        defer a.gpa.free(ptrs);
++        const cbs = a.cbs[0..reads];
++        const ptrs = a.ptrs[0..reads];
+         const id = a.next_id;
+         var b: Batch = .{ .first = a.head, .n = reads, .left = reads, .touch = out_w == null, .dst = dst, .skew = skew, .bytes = bytes };
+         for (0..reads) |j| {
+diff --git a/zig/src/families/dsv41/lanes.zig b/zig/src/families/dsv41/lanes.zig
+index 4f2c8fd..44a3059 100644
+--- a/zig/src/families/dsv41/lanes.zig
++++ b/zig/src/families/dsv41/lanes.zig
+@@ -1150,17 +1150,14 @@ pub const Lanes = struct {
+         const t1 = m.now();
+         if (self.spill) |t| for (wins[0..windows.len]) |w| t.bump(w.base + w.start, w.base + w.start + w.ids.len);
+         const rows = try self.built.build(gpa, &self.seqs, wins[0..windows.len]);
+-        try m.verify(rows, self.built.absorb[0..windows.len]);
+-        const t2 = m.now();
+-        // every row greedy: the device's argmax (R tokens back); else the logits for the host's draws
++        // Decide readout mode BEFORE verify so argmaxRows / topCandRows + pinned async D2H launch ahead of
++        // dr.absorbMany() and host sampling + conclude overlap GPU absorb (eliminating the second stream sync).
+         var greedy = true;
+         for (windows) |w| {
+             if (w.stream.sampling) |sm| if (sm.temperature > 0) {
+                 greedy = false;
+             };
+         }
+-        const tokens: []const u32 = if (greedy) try m.roundArgmax(rows.ids.len) else &.{};
+-        // TF_DS_SAMPLE_CAND=1: extract top-K candidates on GPU instead of copying full vocab logits to host
+         var cand_count: usize = 0;
+         if (!greedy and candOn()) {
+             cand_count = 1;
+@@ -1173,7 +1170,11 @@ pub const Lanes = struct {
+                 cand_count = @max(cand_count, cc);
+             };
+         }
+-        const cand = if (cand_count > 0) try m.roundCandidates(rows.ids.len, cand_count) else null;
++        const ro: model.Model.VerifyReadout = if (greedy) .argmax else if (cand_count > 0) .{ .cand = cand_count } else .none;
++        try m.verifyReadout(rows, self.built.absorb[0..windows.len], ro);
++        const t2 = m.now();
++        const tokens: []const u32 = if (greedy) (if (m.readout_pin != null) m.readoutArgmax(rows.ids.len) else try m.roundArgmax(rows.ids.len)) else &.{};
++        const cand = if (cand_count > 0) (if (m.readout_pin != null) m.readoutCandidates(rows.ids.len, cand_count) else try m.roundCandidates(rows.ids.len, cand_count)) else null;
+         var whole = cand == null;
+         if (cand) |cd| for (cd.flags) |fl| {
+             whole = whole or fl != 0;
+diff --git a/zig/src/families/dsv41/model.zig b/zig/src/families/dsv41/model.zig
+index 552f2d6..a7daaf0 100644
+--- a/zig/src/families/dsv41/model.zig
++++ b/zig/src/families/dsv41/model.zig
+@@ -139,6 +139,10 @@ pub const Model = struct {
+     cand_vals: [round.max_rows * sampling.max_candidates]f32 = undefined,
+     cand_ids: [round.max_rows * sampling.max_candidates]i64 = undefined,
+     cand_flags: [round.max_rows]i32 = undefined,
++    // Overlapped verify readout (argmax / topCand launched before dr.absorbMany, async D2H into pinned host buffer +
++    // event sync so host sampling & conclude run concurrently with GPU absorbMany).
++    readout_ev: ?cuda.Event = null,
++    readout_pin: ?cuda.HostBuffer = null,
+     // the stream a fill is running: its slot and its view of the caches (its extent from base)
+     fill_slot: usize = 0,
+     // the prompt a fill's chunks come from (the caller's, set for the fill) and the thread reading the next chunk's
+@@ -376,6 +380,13 @@ pub const Model = struct {
+         if (m.kvs != null) try m.rd.useShard(&m.eng, &m.arena, a);
+         m.amax = try m.arena.take(round.max_rows * 4);
+         m.cand = try m.arena.take(round.max_rows * (sampling.max_candidates * 12 + 4));
++        m.readout_ev = try cuda.Event.init(d, false);
++        errdefer if (m.readout_ev) |*ev| ev.deinit();
++        const pin_bytes = std.mem.alignForward(usize, round.max_rows * sampling.max_candidates * 4, 8) +
++            std.mem.alignForward(usize, round.max_rows * sampling.max_candidates * 8, 8) +
++            round.max_rows * 4;
++        m.readout_pin = try cuda.HostBuffer.alloc(d, pin_bytes);
++        errdefer if (m.readout_pin) |*hb| hb.free();
+         if (o.graphs) m.graphs = round.Graphs.init(gpa, o.graph_cap);
+         if (o.side) try m.rd.useSide(&m.eng);
+         if (o.prefetch) try m.rd.usePrefetch(&m.eng);
+@@ -559,6 +570,8 @@ pub const Model = struct {
+         if (m.epool) |p| p.deinit(m.gpa);
+         if (m.tables) |*t| t.close();
+         if (m.rdma_rings) |*r| r.close(m.gpa);
++        if (m.readout_pin) |*hb| hb.free();
++        if (m.readout_ev) |*ev| ev.deinit();
+         m.blas.close();
+         if (m.kvs) |*x| x.k.unload();
+         m.arena.deinit();
+@@ -1275,11 +1288,20 @@ pub const Model = struct {
+         return m.ch.head_g;
+     }
+ 
++    /// What verifyReadout extracts from rd.logits before dr.absorbMany() launches on m.stream.
++    pub const VerifyReadout = union(enum) { none, argmax, cand: usize };
++
+     /// One round over every stream's window (rows.windows, each with its stream's slot and extent), then each window
+     /// whose stream drafts has its rows' taps absorbed into its slot's drafter rings at its positions (the served
+     /// eager absorb: rows past the ones the round keeps sit where the drafter never reads, and the next window
+     /// overwrites them). absorb[i]: window i's stream drafts.
+     pub fn verify(m: *Model, rows: round.Rows, absorb: []const bool) !void {
++        return m.verifyReadout(rows, absorb, .none);
++    }
++
++    /// As verify(), launching argmaxRows / topCandRows + async D2H + event record right after round.forward() and
++    /// BEFORE dr.absorbMany(), then syncing only on the readout event so host sampling & conclude overlap GPU absorb.
++    pub fn verifyReadout(m: *Model, rows: round.Rows, absorb: []const bool, ro: VerifyReadout) !void {
+         m.joinAhead(); // a prompt chunk's Engram read-ahead shares the host buffers a round's Engram reads use
+         const e = &m.eng;
+         if (m.prof) try m.stream.synchronize(); // (the GPU idle, so the issue time shows whether the host keeps it fed)
+@@ -1303,6 +1325,32 @@ pub const Model = struct {
+                 m.clk_rounds += 1;
+             }
+         }
++        const R = rows.ids.len;
++        const d = m.ctx.d;
++        const overlapped = ro != .none and m.readout_ev != null and m.readout_pin != null;
++        if (overlapped) {
++            const pin = m.readout_pin.?.bytes;
++            switch (ro) {
++                .none => unreachable,
++                .argmax => {
++                    try m.ops.argmaxRows(m.stream, m.rd.logits, m.vocab, m.vocab, R, m.amax);
++                    try d.check(d.api.cuMemcpyDtoHAsync_v2(pin.ptr, m.amax, R * 4, m.stream.handle), "cuMemcpyDtoHAsync");
++                },
++                .cand => |count| {
++                    const mc = sampling.max_candidates;
++                    const vals = m.cand;
++                    const ids = m.cand + round.max_rows * mc * 4;
++                    const flags = ids + round.max_rows * mc * 8;
++                    const ids_off = std.mem.alignForward(usize, round.max_rows * mc * 4, 8);
++                    const flags_off = ids_off + std.mem.alignForward(usize, round.max_rows * mc * 8, 8);
++                    try m.ops.topCandRows(m.stream, m.rd.logits, m.vocab, m.vocab, R, count, vals, ids, flags);
++                    try d.check(d.api.cuMemcpyDtoHAsync_v2(pin.ptr, vals, R * count * 4, m.stream.handle), "cuMemcpyDtoHAsync");
++                    try d.check(d.api.cuMemcpyDtoHAsync_v2(pin.ptr + ids_off, ids, R * count * 8, m.stream.handle), "cuMemcpyDtoHAsync");
++                    try d.check(d.api.cuMemcpyDtoHAsync_v2(pin.ptr + flags_off, flags, R * 4, m.stream.handle), "cuMemcpyDtoHAsync");
++                },
++            }
++            try m.readout_ev.?.record(m.stream);
++        }
+         const t1 = m.now();
+         if (m.dr) |*dr| {
+             const wins = rows.windows orelse return error.BadRound;
+@@ -1315,10 +1363,34 @@ pub const Model = struct {
+             }
+             if (n > 0) try dr.absorbMany(e, &m.ch, &m.dpool.?, items[0..n]);
+         }
+-        try m.stream.synchronize();
++        if (overlapped and !m.prof) {
++            try m.readout_ev.?.synchronize();
++        } else {
++            try m.stream.synchronize();
++        }
+         if (m.prof) m.t_absorb = m.now() - t1;
+     }
+ 
++    /// Greedy tokens already landed in readout_pin by verifyReadout(..., .argmax).
++    pub fn readoutArgmax(m: *const Model, R: usize) []const u32 {
++        const ptr: [*]const u32 = @ptrCast(@alignCast(m.readout_pin.?.bytes.ptr));
++        return ptr[0..R];
++    }
++
++    pub const Candidates = struct { vals: []const f32, ids: []const i64, flags: []const i32 };
++
++    /// Top candidates already landed in readout_pin by verifyReadout(..., .{ .cand = count }).
++    pub fn readoutCandidates(m: *const Model, R: usize, count: usize) Candidates {
++        const mc = sampling.max_candidates;
++        const pin = m.readout_pin.?.bytes;
++        const ids_off = std.mem.alignForward(usize, round.max_rows * mc * 4, 8);
++        const flags_off = ids_off + std.mem.alignForward(usize, round.max_rows * mc * 8, 8);
++        const vals: [*]const f32 = @ptrCast(@alignCast(pin.ptr));
++        const ids: [*]const i64 = @ptrCast(@alignCast(pin.ptr + ids_off));
++        const flags: [*]const i32 = @ptrCast(@alignCast(pin.ptr + flags_off));
++        return .{ .vals = vals[0 .. R * count], .ids = ids[0 .. R * count], .flags = flags[0..R] };
++    }
++
+     /// The rounds' GPU clocks (a profile): the forward's start and each stretch's ends, for its gaps.
+     pub fn useClock(m: *Model, marks: u8) !void {
+         m.rd.clk_marks = marks == 1 or marks == 3;
+@@ -1359,7 +1431,7 @@ pub const Model = struct {
+ 
+     /// The round's first `count` candidates a row (sampling.topCandidates' set and order) on the host, from the
+     /// device's logits: vals and ids [R, count], flags [R] (non-zero: that row must be read whole, roundLogits).
+-    pub fn roundCandidates(m: *Model, R: usize, count: usize) !struct { vals: []const f32, ids: []const i64, flags: []const i32 } {
++    pub fn roundCandidates(m: *Model, R: usize, count: usize) !Candidates {
+         const d = m.ctx.d;
+         const mc = sampling.max_candidates;
+         const vals = m.cand;
+diff --git a/zig/src/families/dsv41/round.zig b/zig/src/families/dsv41/round.zig
+index a4bc646..618f20e 100644
+--- a/zig/src/families/dsv41/round.zig
++++ b/zig/src/families/dsv41/round.zig
+@@ -1518,6 +1518,15 @@ pub fn forward(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches
+     rd.has_cand = false;
+     rd.has_cblk = false;
+     rd.kk = 0;
++    // Hash all Engram layers and submit ONLY the first Engram layer's AIO before setGlue + Stretch 0 launch so it
++    // gets a head start without NVMe queue contention from later Engram layers (which are submitted after Stretch 1).
++    var ah: Ahead = .{};
++    const n_engram = e.c.engram_layers.slice().len;
++    if (n_engram > 0) {
++        const eh_ptr = eh orelse return error.NoEngramTables;
++        try engramHash(e, eh_ptr, seq, rows, &ah);
++        if (ah.aio) try engramSubmit(e, eh_ptr, &ah, 0);
++    }
+     try setGlue(e, rd, rows);
+     rd.smode = .off;
+     rd.sring = false;
+@@ -1530,30 +1539,31 @@ pub fn forward(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches
+     }
+     if (e.kv) |kv| try shardRound(e, rd, rows, kv);
+     var cy: Carry = .{ .h = rd.h, .spare = rd.h_alt, .pre = rd.pre, .pre_f = rd.pre_f };
+-    // the round's Engram reads, every layer's at once (AIO): hashed and submitted once the first stretch is issued
+-    // (its GPU time covers the reads), landed on the host before each Engram layer's stretch
+-    var ah: Ahead = .{};
+-    var ahead = e.c.engram_layers.slice().len == 0;
+     // the stretches: cut before each Engram layer (TF_DS_ENGRAM_SPLIT on), its rows read on the host before it
+     var li: usize = 0;
+     var sn: u32 = 0;
++    var next_engram: usize = 1; // slot 0 was already submitted before Stretch 0
+     try rd.clock(e, Round.clock_start);
+     rd.launch_mark = cuda.launch.count;
+     while (li < w.layers.len) : (sn += 1) {
+         var end = li + 1;
+         while (end < w.layers.len and w.layers[end].engram_wkv == null) end += 1;
+         if (w.layers[li].engram_wkv != null) {
+-            if (!ahead) try engramAhead(e, eh orelse return error.NoEngramTables, seq, rows, &ah);
+-            ahead = true;
+-            try engramLand(e, rd, eh orelse return error.NoEngramTables, &ah, li);
++            const eh_ptr = eh orelse return error.NoEngramTables;
++            try engramLand(e, rd, eh_ptr, &ah, li);
+         }
+         try rd.clock(e, Round.clock_wait);
+         if (graphs) |g| {
+             try g.run(.{ .rows = @intCast(R), .bucket = rd.bucket, .stretch = sn, .mode = @intFromEnum(rd.smode) }, e, rd, ch, cs, rings, &cy, li, end);
+         } else try stretch(e, rd, ch, cs, rings, &cy, li, end, probe);
+         try rd.clock(e, Round.clock_tail);
+-        if (!ahead) try engramAhead(e, eh orelse return error.NoEngramTables, seq, rows, &ah);
+-        ahead = true;
++        // Once Stretch 1 (or any stretch starting at an Engram layer) has launched onto GPU, submit the NEXT Engram
++        // layer's AIO so its reads run completely in parallel with the multi-layer stretch (~10 ms) without contending
++        // with the urgent Layer 1 reads during Stretch 0 (~0.7 ms).
++        if (ah.aio and w.layers[li].engram_wkv != null and next_engram < n_engram) {
++            try engramSubmit(e, eh orelse return error.NoEngramTables, &ah, next_engram);
++            next_engram += 1;
++        }
+         li = end;
+     }
+     if (graphs != null) {
+@@ -1668,16 +1678,16 @@ fn mix(e: *const Engine, rd: *Round, h: u64, spare: *u64, pending: *?u64, params
+ }
+ 
+ /// A round's Engram reads, ahead of the stretches that use them: every window's n-grams hashed once (all the Engram
+-/// layers), each layer's ids in its own part of the host buffers (two layers in flight); with AIO every layer's reads
+-/// go out at the round's start, else each layer's when its stretch comes (the reader pool).
+-const Ahead = struct { ids: [2]u64 = .{ 0, 0 }, aio: bool = false, R: usize = 0 };
++/// layers), each layer's ids in its own part of the host buffers; with AIO each layer's reads are submitted just
++/// ahead of its stretch (layer 0 before Stretch 0, layer 1 after Stretch 1 launches) to avoid NVMe queue contention.
++const Ahead = struct { ids: [2]u64 = .{ 0, 0 }, submitted: [2]bool = .{ false, false }, aio: bool = false, R: usize = 0 };
+ 
+ /// Layer slot j's first row in the Engram host's buffers (a round's rows of each Engram layer apart).
+ fn aheadRow(j: usize) usize {
+     return j * max_rows;
+ }
+ 
+-fn engramAhead(e: *const Engine, eh: *prompt.EngramHost, seq: []const i32, rows: Rows, ah: *Ahead) !void {
++fn engramHash(e: *const Engine, eh: *prompt.EngramHost, seq: []const i32, rows: Rows, ah: *Ahead) !void {
+     const c = e.c;
+     const R = rows.ids.len;
+     const cols = eh.hasher.cols();
+@@ -1693,17 +1703,27 @@ fn engramAhead(e: *const Engine, eh: *prompt.EngramHost, seq: []const i32, rows:
+         eh.hasher.hashes(w.seq, start, w.n, eh.hashes[w.row * per .. (w.row + w.n) * per]);
+     }
+     ah.* = .{ .aio = eh.aio != null, .R = R };
+-    for (c.engram_layers.slice(), 0..) |li, j| {
+-        const tbl = eh.tables.layers.get(li) orelse return error.MissingEngramTable;
++    for (c.engram_layers.slice(), 0..) |_, j| {
+         const f0 = aheadRow(j) * k;
+         for (0..R) |r| {
+             for (0..k) |q| eh.flat[f0 + r * k + q] = eh.hashes[(r * eh.hasher.layers + j) * cols + eh.lo + q];
+         }
+-        if (eh.aio) |aio| ah.ids[j] = try aio.start(tbl, eh.flat[f0..][0 .. R * k], eh.w[f0 * tbl.row_w ..][0 .. R * k * tbl.row_w], eh.s[f0 * tbl.row_s ..][0 .. R * k * tbl.row_s]);
+     }
+     if (eh.io != null) eh.t_hash += stamp(eh) - t0;
+ }
+ 
++fn engramSubmit(e: *const Engine, eh: *prompt.EngramHost, ah: *Ahead, j: usize) !void {
++    const li = e.c.engram_layers.slice()[j];
++    const tbl = eh.tables.layers.get(li) orelse return error.MissingEngramTable;
++    const k = eh.hi - eh.lo;
++    const f0 = aheadRow(j) * k;
++    const m = ah.R * k;
++    if (eh.aio) |aio| {
++        ah.ids[j] = try aio.start(tbl, eh.flat[f0..][0..m], eh.w[f0 * tbl.row_w ..][0 .. m * tbl.row_w], eh.s[f0 * tbl.row_s ..][0 .. m * tbl.row_s]);
++        ah.submitted[j] = true;
++    }
++}
++
+ /// Layer li's Engram rows of the round's rows (Engram.hashes of each row's stream's ids through the row, this rank's
+ /// columns, the tables' FP8 rows decoded to bf16 as Engram._decode does) into rd.e_in: their reads landed (or made
+ /// now), decoded, uploaded.
+@@ -1715,7 +1735,7 @@ fn engramLand(e: *const Engine, rd: *Round, eh: *prompt.EngramHost, ah: *const A
+     const f0 = aheadRow(j) * k;
+     const m = ah.R * k;
+     const t1 = stamp(eh);
+-    if (ah.aio) {
++    if (ah.aio and ah.submitted[j]) {
+         try eh.aio.?.wait(ah.ids[j]);
+     } else try eh.pool.gather(tbl, eh.flat[f0..][0..m], eh.w[f0 * tbl.row_w ..][0 .. m * tbl.row_w], eh.s[f0 * tbl.row_s ..][0 .. m * tbl.row_s]);
+     const t2 = stamp(eh);

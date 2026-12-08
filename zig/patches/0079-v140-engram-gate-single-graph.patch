@@ -1,0 +1,581 @@
+diff --git a/zig/src/families/dsv41/engram_gate.zig b/zig/src/families/dsv41/engram_gate.zig
+new file mode 100644
+index 0000000..45cd78c
+--- /dev/null
++++ b/zig/src/families/dsv41/engram_gate.zig
+@@ -0,0 +1,244 @@
++//! TF_DS_ENGRAM_GATE=1 (backported from TensorFold v1.4.0 engram_gate.cu): GPU-polled Engram staging so a decode
++//! round runs all 40 layers + head in ONE continuous CUDA Graph instead of splitting into 3 stretches at layers 1 & 14.
++const std = @import("std");
++const cuda = @import("cuda");
++const Config = @import("config.zig").Config;
++const engram = @import("engram.zig");
++const engram_io = @import("engram_io.zig");
++const prompt = @import("prompt.zig");
++
++pub const ctl_want: usize = 0;
++pub const ctl_ready: usize = 1; // ctl[1 + j] = last published round seq for Engram layer slot j (0..1)
++pub const ctl_err: usize = 7;
++pub const ctl_n: usize = 8;
++pub const max_layers: usize = 2;
++pub const default_timeout_ns: i64 = 30 * std.time.ns_per_s;
++
++pub fn enabledEnv() bool {
++    const v = std.c.getenv("TF_DS_ENGRAM_GATE") orelse return false;
++    return std.mem.eql(u8, std.mem.span(v), "1");
++}
++
++pub const Gate = struct {
++    gpa: std.mem.Allocator,
++    ctl_buf: cuda.HostBuffer,
++    stage_buf: cuda.HostBuffer,
++    ctl: []i64,
++    staging: []u16,
++    ctl_dev: u64,
++    stage_dev: u64,
++    n_layers: usize,
++    layer_ids: [max_layers]u16 = .{ 0, 0 },
++    max_rows: usize,
++    ahead_stride: usize, // matches round.max_rows so eh.flat/w/s offsets align with round.aheadRow(j)
++    k: usize,
++    row_w: usize,
++    slot_elems: usize, // u16 elements per (layer, ping/pong) slot (16-byte aligned)
++    slot_bytes: usize,
++    timeout_ns: i64 = default_timeout_ns,
++
++    // Worker synchronization (POSIX mutex/condvar, same pattern as TensorFold v1.4.0 engram_gate.zig)
++    mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
++    work_cv: std.c.pthread_cond_t = .{},
++    done_cv: std.c.pthread_cond_t = .{},
++    stop: bool = false,
++    busy: bool = false,
++    has_job: bool = false,
++    thread: ?std.Thread = null,
++
++    // Active job parameters (protected by mu while has_job/busy)
++    seq: i64 = 0,
++    eh: ?*prompt.EngramHost = null,
++    job_r: usize = 0,
++    job_id0: u64 = 0,
++    job_id0_valid: bool = false,
++    job_err: ?anyerror = null,
++
++    pub fn open(gpa: std.mem.Allocator, d: *const cuda.Driver, c: *const Config, eh: *const prompt.EngramHost, max_rows: usize, ahead_stride: usize) !*Gate {
++        const layers = c.engram_layers.slice();
++        if (layers.len == 0 or layers.len > max_layers) return error.BadEngramGate;
++        const t0 = eh.tables.layers.get(layers[0]) orelse return error.MissingEngramTable;
++        const k = eh.hi - eh.lo;
++        const raw_bytes = max_rows * k * t0.row_w * 2;
++        const slot_bytes = std.mem.alignForward(usize, raw_bytes, 256);
++        const slot_elems = slot_bytes / 2;
++
++        var ctl_buf = try cuda.HostBuffer.allocMapped(d, ctl_n * 8);
++        errdefer ctl_buf.free();
++        var stage_buf = try cuda.HostBuffer.allocMapped(d, layers.len * 2 * slot_bytes);
++        errdefer stage_buf.free();
++        @memset(ctl_buf.bytes, 0);
++        @memset(stage_buf.bytes, 0);
++
++        const g = try gpa.create(Gate);
++        errdefer gpa.destroy(g);
++        g.* = .{
++            .gpa = gpa,
++            .ctl_buf = ctl_buf,
++            .stage_buf = stage_buf,
++            .ctl = @alignCast(std.mem.bytesAsSlice(i64, ctl_buf.bytes)),
++            .staging = @alignCast(std.mem.bytesAsSlice(u16, stage_buf.bytes)),
++            .ctl_dev = try ctl_buf.device(),
++            .stage_dev = try stage_buf.device(),
++            .n_layers = layers.len,
++            .max_rows = max_rows,
++            .ahead_stride = ahead_stride,
++            .k = k,
++            .row_w = t0.row_w,
++            .slot_elems = slot_elems,
++            .slot_bytes = slot_bytes,
++        };
++        for (layers, 0..) |li, j| g.layer_ids[j] = li;
++        g.thread = try std.Thread.spawn(.{ .stack_size = 1 << 20 }, workerLoop, .{g});
++        std.log.info("engram-gate: on (TF_DS_ENGRAM_GATE=1): single-graph GPU-polled Engram ({d} layers, {d} KiB mapped)", .{ layers.len, (layers.len * 2 * slot_bytes) >> 10 });
++        return g;
++    }
++
++    pub fn deinit(g: *Gate) void {
++        _ = std.c.pthread_mutex_lock(&g.mu);
++        g.stop = true;
++        _ = std.c.pthread_cond_signal(&g.work_cv);
++        _ = std.c.pthread_mutex_unlock(&g.mu);
++        if (g.thread) |th| th.join();
++        g.stage_buf.free();
++        g.ctl_buf.free();
++        g.gpa.destroy(g);
++    }
++
++    /// Device base pointer for Engram layer slot j's ping-pong staging buffers.
++    pub fn layerBaseDev(g: *const Gate, j: usize) u64 {
++        return g.stage_dev + j * 2 * g.slot_bytes;
++    }
++
++    /// Bytes to copy into rd.e_in for `r` rows.
++    pub fn copyBytes(g: *const Gate, r: usize) usize {
++        return r * g.k * g.row_w * 2;
++    }
++
++    /// Wait until any in-flight worker job has completed.
++    pub fn waitWorker(g: *Gate) void {
++        _ = std.c.pthread_mutex_lock(&g.mu);
++        defer _ = std.c.pthread_mutex_unlock(&g.mu);
++        while (g.has_job or g.busy) {
++            _ = std.c.pthread_cond_wait(&g.done_cv, &g.mu);
++        }
++    }
++
++    /// Arm a round after `eh.flat` is populated for all layers: submits layer 0 AIO immediately (when AIO is on),
++    /// publishes ctl[0] = ++seq, and wakes the worker to decode layer 0 -> publish ctl[1] -> submit+wait+decode layer 1
++    /// -> publish ctl[2] concurrently while the GPU executes the single 40-layer CUDA Graph.
++    pub fn arm(g: *Gate, eh: *prompt.EngramHost, r: usize) !void {
++        if (r > g.max_rows) return error.EngramShape;
++        g.waitWorker();
++        @atomicStore(i64, &g.ctl[ctl_err], 0, .release);
++
++        var id0: u64 = 0;
++        var id0_valid = false;
++        if (eh.aio) |aio| {
++            const tbl0 = eh.tables.layers.get(g.layer_ids[0]) orelse return error.MissingEngramTable;
++            const m = r * g.k;
++            id0 = try aio.start(tbl0, eh.flat[0..m], eh.w[0 .. m * tbl0.row_w], eh.s[0 .. m * tbl0.row_s]);
++            id0_valid = true;
++        }
++
++        const next_seq = g.seq + 1;
++        g.seq = next_seq;
++        @atomicStore(i64, &g.ctl[ctl_want], next_seq, .release);
++
++        _ = std.c.pthread_mutex_lock(&g.mu);
++        g.eh = eh;
++        g.job_r = r;
++        g.job_id0 = id0;
++        g.job_id0_valid = id0_valid;
++        g.job_err = null;
++        g.has_job = true;
++        g.busy = true;
++        _ = std.c.pthread_cond_signal(&g.work_cv);
++        _ = std.c.pthread_mutex_unlock(&g.mu);
++    }
++
++    /// After a round completes on GPU: drain worker and report any host read fault or GPU wait timeout.
++    pub fn check(g: *Gate) !void {
++        g.waitWorker();
++        if (g.job_err) |err| {
++            g.job_err = null;
++            return err;
++        }
++        const err_slot = @atomicLoad(i64, &g.ctl[ctl_err], .acquire);
++        if (err_slot != 0) {
++            @atomicStore(i64, &g.ctl[ctl_err], 0, .release);
++            std.log.warn("engram-gate: GPU timed out waiting for Engram layer slot {d}", .{err_slot});
++            return error.EngramGateTimeout;
++        }
++    }
++
++    fn workerLoop(g: *Gate) void {
++        while (true) {
++            _ = std.c.pthread_mutex_lock(&g.mu);
++            while (!g.has_job and !g.stop) {
++                _ = std.c.pthread_cond_wait(&g.work_cv, &g.mu);
++            }
++            if (g.stop and !g.has_job) {
++                _ = std.c.pthread_mutex_unlock(&g.mu);
++                return;
++            }
++            const eh = g.eh.?;
++            const r = g.job_r;
++            const seq = g.seq;
++            const id0 = g.job_id0;
++            const id0_valid = g.job_id0_valid;
++            g.has_job = false;
++            _ = std.c.pthread_mutex_unlock(&g.mu);
++
++            const err_got = g.processRound(eh, r, seq, id0, id0_valid);
++            if (err_got != null) {
++                // Unblock GPU polling immediately on host read error so the round finishes and check() surfaces the fault
++                for (0..g.n_layers) |j| @atomicStore(i64, &g.ctl[ctl_ready + j], seq, .release);
++            }
++
++            _ = std.c.pthread_mutex_lock(&g.mu);
++            g.job_err = err_got;
++            g.busy = false;
++            _ = std.c.pthread_cond_broadcast(&g.done_cv);
++            _ = std.c.pthread_mutex_unlock(&g.mu);
++        }
++    }
++
++    fn processRound(g: *Gate, eh: *prompt.EngramHost, r: usize, seq: i64, id0: u64, id0_valid: bool) ?anyerror {
++        const ping: usize = @intCast(@as(u64, @bitCast(seq)) & 1);
++        const m = r * g.k;
++        for (0..g.n_layers) |j| {
++            const tbl = eh.tables.layers.get(g.layer_ids[j]) orelse return error.MissingEngramTable;
++            const f0 = j * g.ahead_stride * g.k;
++            const w0 = f0 * tbl.row_w;
++            const s0 = f0 * tbl.row_s;
++            if (j == 0 and id0_valid) {
++                eh.aio.?.wait(id0) catch |err| return prompt.rankFault(err);
++            } else if (eh.aio) |aio| {
++                const id = aio.start(tbl, eh.flat[f0..][0..m], eh.w[w0..][0 .. m * tbl.row_w], eh.s[s0..][0 .. m * tbl.row_s]) catch |err| return prompt.rankFault(err);
++                aio.wait(id) catch |err| return prompt.rankFault(err);
++            } else {
++                eh.pool.gather(tbl, eh.flat[f0..][0..m], eh.w[w0..][0 .. m * tbl.row_w], eh.s[s0..][0 .. m * tbl.row_s]) catch |err| return prompt.rankFault(err);
++            }
++            const dst_off = (j * 2 + ping) * g.slot_elems;
++            const dst = g.staging[dst_off..][0 .. m * tbl.row_w];
++            for (0..m) |i| {
++                engram.decodeRow(
++                    eh.w[w0 + i * tbl.row_w ..][0..tbl.row_w],
++                    eh.s[s0 + i * tbl.row_s ..][0..tbl.row_s],
++                    dst[i * tbl.row_w ..][0..tbl.row_w],
++                );
++            }
++            @atomicStore(i64, &g.ctl[ctl_ready + j], seq, .release);
++        }
++        return null;
++    }
++};
++
++test "engram_gate: default env is off and layout constants match kernel" {
++    try std.testing.expect(!enabledEnv());
++    try std.testing.expectEqual(@as(usize, 0), ctl_want);
++    try std.testing.expectEqual(@as(usize, 1), ctl_ready);
++    try std.testing.expectEqual(@as(usize, 7), ctl_err);
++    try std.testing.expectEqual(@as(usize, 8), ctl_n);
++}
+diff --git a/zig/kernels/cuda/dsv41_ops.cu b/zig/kernels/cuda/dsv41_ops.cu
+index ff0adfe..9735c64 100644
+--- a/zig/kernels/cuda/dsv41_ops.cu
++++ b/zig/kernels/cuda/dsv41_ops.cu
+@@ -634,3 +634,50 @@ extern "C" __global__ void tf_ds_vspan_kernel(const unsigned char* types, const
+         out[i] = ty == 1 ? rows[(long long)row_of[t] * dim + c] : ty == 0 ? start[c] : ty == 2 ? newline[c] : end[c];
+     }
+ }
++
++// GPU-polled Engram gate (ported verbatim from TensorFold v1.4.0 engram_gate.cu):
++// ctl (pinned, mapped): ctl[0] = armed round seq, ctl[ready] = last published round seq for layer slot;
++// on timeout ctl[err_slot] = ready. Copies double-buffered staging slot into rd.e_in inside a single CUDA Graph.
++__device__ __forceinline__ long long tf_ds_ld_acquire_sys(const long long* p) {
++    long long v;
++    asm volatile("ld.acquire.sys.s64 %0, [%1];" : "=l"(v) : "l"(p) : "memory");
++    return v;
++}
++
++__device__ __forceinline__ unsigned long long tf_ds_gate_now_ns() {
++    unsigned long long t;
++    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
++    return t;
++}
++
++extern "C" __global__ void tf_ds_engram_gate_copy(long long* ctl, int ready, int err_slot, const unsigned char* base,
++                                                  long long stride, unsigned char* dst, long long nbytes,
++                                                  long long timeout_ns, int vec) {
++    __shared__ long long want_s;
++    if (threadIdx.x == 0) {
++        const long long want = tf_ds_ld_acquire_sys(ctl);
++        const unsigned long long t0 = tf_ds_gate_now_ns();
++        while (tf_ds_ld_acquire_sys(ctl + ready) < want) {
++            if ((long long)(tf_ds_gate_now_ns() - t0) > timeout_ns) {
++                *reinterpret_cast<volatile long long*>(ctl + err_slot) = ready;
++                __threadfence_system();
++                break;
++            }
++            __nanosleep(256);
++        }
++        want_s = want;
++    }
++    __syncthreads();
++    const unsigned char* src = base + (want_s & 1) * stride;
++    const long long step = (long long)gridDim.x * blockDim.x;
++    const long long first = (long long)blockIdx.x * blockDim.x + threadIdx.x;
++    long long done = 0;
++    if (vec) {
++        const long long n16 = nbytes >> 4;
++        const uint4* s4 = reinterpret_cast<const uint4*>(src);
++        uint4* d4 = reinterpret_cast<uint4*>(dst);
++        for (long long i = first; i < n16; i += step) d4[i] = __ldcv(s4 + i);
++        done = n16 << 4;
++    }
++    for (long long i = done + first; i < nbytes; i += step) dst[i] = __ldcv(src + i);
++}
+diff --git a/zig/src/families/dsv41/dsv41.zig b/zig/src/families/dsv41/dsv41.zig
+index b8d1852..c0805e4 100644
+--- a/zig/src/families/dsv41/dsv41.zig
++++ b/zig/src/families/dsv41/dsv41.zig
+@@ -16,6 +16,7 @@ pub const weights = @import("weights.zig");
+ pub const engram_io = @import("engram_io.zig");
+ pub const engram_aio = @import("engram_aio.zig");
+ pub const engram_lead = @import("engram_lead.zig");
++pub const engram_gate = @import("engram_gate.zig");
+ pub const link = @import("link.zig");
+ pub const comm = @import("comm.zig");
+ pub const tri = @import("tri.zig");
+@@ -101,6 +102,7 @@ test {
+     refAll(ring2d);
+     refAll(text);
+     refAll(round);
++    refAll(engram_gate);
+     refAll(@import("graph_cache.zig"));
+     refAll(round2d);
+     refAll(draft2d);
+diff --git a/zig/src/families/dsv41/model.zig b/zig/src/families/dsv41/model.zig
+index 4218101..d684e40 100644
+--- a/zig/src/families/dsv41/model.zig
++++ b/zig/src/families/dsv41/model.zig
+@@ -19,6 +19,7 @@ const draft = @import("draft.zig");
+ const engram = @import("engram.zig");
+ const engram_io = @import("engram_io.zig");
+ const engram_aio = @import("engram_aio.zig");
++const engram_gate = @import("engram_gate.zig");
+ const exl3_prefill = @import("exl3_prefill.zig");
+ const exl3_linear = @import("exl3_linear.zig");
+ const exl3_experts = @import("exl3_experts.zig");
+@@ -217,6 +218,13 @@ pub const Model = struct {
+                 if (rb == 2) std.log.info("dsv41: prompt indexer row-batching TF_DS_IDX_RB=2 enabled (2x lower index KV bandwidth)", .{});
+             }
+         }
++        if (std.c.getenv("TF_DS_L2PF_RATE_GBPS")) |v| {
++            const rate = std.fmt.parseFloat(f64, std.mem.span(v)) catch 230.0;
++            if (rate >= 10.0 and rate <= 1000.0) {
++                ops_mod.l2_rate_gbps = rate;
++                std.log.info("dsv41: L2 prefetch pacing rate set to {d:.1} GB/s (TF_DS_L2PF_RATE_GBPS)", .{rate});
++            }
++        }
+         prompt.aliasEnv(); // TF_DS_PROMPT_ALIAS: this rank's memory only
+         m.spans = .empty;
+         m.img_buf = null;
+@@ -474,7 +482,11 @@ pub const Model = struct {
+                     std.log.info("engram-lead: on (rank {d}): each Engram layer's prompt rows read a chunk ahead", .{o.rank});
+                 } else std.log.warn("engram-lead: off (rank {d}): it needs the Engram AIO (TF_DS_ENGRAM_AIO=1; rank 1: --aio 1)", .{o.rank});
+             }
++            if (engram_gate.enabledEnv()) {
++                m.rd.egate = try engram_gate.Gate.open(gpa, d, c, &m.eh.?, o.round_rows, round.max_rows);
++            }
+         } else if (c.engram_layers.slice().len > 0) return error.NoEngramTables;
++        errdefer if (m.rd.egate) |g| g.deinit();
+ 
+         // a vision checkpoint's image routing bias (without it a prompt with images is refused; text runs as ever)
+         if (c.vision) {
+@@ -595,6 +607,10 @@ pub const Model = struct {
+         m.rd.dropSide(&m.eng);
+         m.rd.dropPrefetch();
+         m.rd.dropShard();
++        if (m.rd.egate) |g| {
++            g.deinit();
++            m.rd.egate = null;
++        }
+         if (m.aio) |x| x.deinit();
+         if (m.paio) |x| x.deinit();
+         if (m.paio2) |x| x.deinit();
+@@ -682,6 +698,7 @@ pub const Model = struct {
+         if (m.ahead) |th| th.join();
+         m.ahead = null;
+         m.lead.joinAll(); // (TF_DS_ENGRAM_LEAD's readers)
++        if (m.rd.egate) |g| g.waitWorker();
+     }
+ 
+     /// A kept prompt state's own bytes (the prompt cache's snapshots; the compressed plane stays in the stream's
+@@ -1403,6 +1420,7 @@ pub const Model = struct {
+         } else {
+             try m.stream.synchronize();
+         }
++        if (m.rd.egate) |g| try g.check();
+         if (m.prof) m.t_absorb = m.now() - t1;
+     }
+ 
+diff --git a/zig/src/families/dsv41/ops.zig b/zig/src/families/dsv41/ops.zig
+index ced4675..559f638 100644
+--- a/zig/src/families/dsv41/ops.zig
++++ b/zig/src/families/dsv41/ops.zig
+@@ -12,6 +12,9 @@ fn blocks(count: usize, threads: usize) u32 {
+     return @intCast(@min((count + threads - 1) / threads, 65535));
+ }
+ 
++/// Configurable L2 prefetch pacing rate in GB/s (TF_DS_L2PF_RATE_GBPS; default 230.0, GB10 v1.4.0 tunes ~150.0).
++pub var l2_rate_gbps: f64 = 230.0;
++
+ /// tf_ds_l2_prefetch_kernel's argument: up to 16 device ranges (their first byte and length).
+ pub const Prefetch = extern struct { ptr: [16]u64 = @splat(0), bytes: [16]u64 = @splat(0), n: c_int = 0 };
+ 
+@@ -38,6 +41,7 @@ pub const Ops = struct {
+     argmax_rows: cuda.Function,
+     top_cand_rows: cuda.Function,
+     gpu_clock: cuda.Function,
++    engram_gate_copy: cuda.Function,
+ 
+     /// The three images (cuda.kernels.torch_pointwise, torch_movement and dsv41_ops, or the fatbins' bytes).
+     pub fn load(d: *const cuda.Driver, pointwise: []const u8, movement: []const u8, family: []const u8) !Ops {
+@@ -70,6 +74,7 @@ pub const Ops = struct {
+             .argmax_rows = try fm.function("tf_ds_argmax_rows_kernel"),
+             .top_cand_rows = try fm.function("tf_ds_top_cand_rows_kernel"),
+             .gpu_clock = try fm.function("tf_ds_clock_kernel"),
++            .engram_gate_copy = try fm.function("tf_ds_engram_gate_copy"),
+         };
+     }
+ 
+@@ -179,9 +184,10 @@ pub const Ops = struct {
+     pub fn l2Prefetch(o: *const Ops, s: cuda.Stream, pf: Prefetch) !void {
+         if (pf.n == 0) return;
+         // the served decode settings (exl3/prefetch.py): 3 us before the first wave, waves of 128 chunks of 8 KiB
+-        // at 230 GB/s (TF_EXL3_L2_DELAY_NS, TF_EXL3_L2_RATE_GBPS), one block
++        // at l2_rate_gbps (default 230 GB/s; TF_DS_L2PF_RATE_GBPS=150 avoids starving ConnectX-7 RoCE DMA on GB10)
+         const delay_ns: c_longlong = 3000;
+-        const wave_ns: c_longlong = @intFromFloat(128.0 * 8192.0 / 230.0);
++        const rate = if (l2_rate_gbps >= 10.0) l2_rate_gbps else 230.0;
++        const wave_ns: c_longlong = @intFromFloat(128.0 * 8192.0 / rate);
+         var a: cuda.Args = .{};
+         a.add(pf);
+         a.add(delay_ns);
+@@ -189,6 +195,22 @@ pub const Ops = struct {
+         try cuda.launch.launch(o.l2_prefetch, .{ .grid = .{ .x = 1 }, .block = .{ .x = 128 } }, s, &a);
+     }
+ 
++    /// GPU-polled Engram staging wait + copy into rd.e_in (TF_DS_ENGRAM_GATE=1, capturable inside a single CUDA Graph).
++    pub fn engramGateCopy(o: *const Ops, s: cuda.Stream, ctl_dev: u64, ready_slot: usize, err_slot: usize, base_dev: u64, stride: usize, dst: u64, nbytes: usize, timeout_ns: i64) !void {
++        if (nbytes == 0) return;
++        var a: cuda.Args = .{};
++        a.add(ctl_dev);
++        a.add(@as(c_int, @intCast(ready_slot)));
++        a.add(@as(c_int, @intCast(err_slot)));
++        a.add(base_dev);
++        a.add(@as(c_longlong, @intCast(stride)));
++        a.add(dst);
++        a.add(@as(c_longlong, @intCast(nbytes)));
++        a.add(@as(c_longlong, @intCast(timeout_ns)));
++        a.add(@as(c_int, if (nbytes % 16 == 0) 1 else 0));
++        try cuda.launch.launch(o.engram_gate_copy, .{ .grid = .{ .x = 4 }, .block = .{ .x = 256 } }, s, &a);
++    }
++
+     /// The indexer's selection of every scanned key (its top-k takes all nb): out [rows, nb] int64 = j where j <
+     /// vis[r], else -1 (vis [rows] int64), on the device.
+     pub fn iotaVis(o: *const Ops, s: cuda.Stream, vis: u64, out: u64, nb: usize, rows: usize) !void {
+diff --git a/zig/src/families/dsv41/round.zig b/zig/src/families/dsv41/round.zig
+index ae39009..d33518b 100644
+--- a/zig/src/families/dsv41/round.zig
++++ b/zig/src/families/dsv41/round.zig
+@@ -25,6 +25,7 @@ const exl3_experts = @import("exl3_experts.zig");
+ const round2d = @import("round2d.zig");
+ const exl3_experts2d = @import("exl3_experts2d.zig");
+ const engram = @import("engram.zig");
++const engram_gate = @import("engram_gate.zig");
+ const exact = @import("exact.zig");
+ const ops_mod = @import("ops.zig");
+ const shard = @import("shard.zig");
+@@ -250,6 +251,8 @@ pub const Round = struct {
+     pm2: u64 = 0,
+     pl2: u64 = 0,
+     po2: u64 = 0,
++    // TF_DS_ENGRAM_GATE=1: GPU-polled Engram gate fusing all 40 layers + head into ONE continuous CUDA Graph
++    egate: ?*engram_gate.Gate = null,
+ 
+     pub fn init(e: *const Engine, a: *prompt.Arena, gpa: std.mem.Allocator, pool_cap: usize) !Round {
+         return initAliased(e, a, gpa, pool_cap, null);
+@@ -307,6 +310,7 @@ pub const Round = struct {
+         rd.pm2 = 0;
+         rd.pl2 = 0;
+         rd.po2 = 0;
++        rd.egate = null;
+         rd.glue = try a.take(glue_n * max_rows * 8); // glue rows at max_rows apart
+         rd.inputs = try a.take(5 * R * 8);
+         rd.ids = rd.inputs;
+@@ -1558,10 +1562,15 @@ pub fn forward(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches
+     // gets a head start without NVMe queue contention from later Engram layers (which are submitted after Stretch 1).
+     var ah: Ahead = .{};
+     const n_engram = e.c.engram_layers.slice().len;
++    const use_gate = rd.egate != null and eh != null and probe == null and n_engram > 0;
+     if (n_engram > 0) {
+         const eh_ptr = eh orelse return error.NoEngramTables;
+         try engramHash(e, eh_ptr, seq, rows, &ah);
+-        if (ah.aio) try engramSubmit(e, eh_ptr, &ah, 0);
++        if (use_gate) {
++            try rd.egate.?.arm(eh_ptr, R);
++        } else if (ah.aio) {
++            try engramSubmit(e, eh_ptr, &ah, 0);
++        }
+     }
+     try setGlue(e, rd, rows);
+     rd.smode = .off;
+@@ -1575,32 +1584,41 @@ pub fn forward(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches
+     }
+     if (e.kv) |kv| try shardRound(e, rd, rows, kv);
+     var cy: Carry = .{ .h = rd.h, .spare = rd.h_alt, .pre = rd.pre, .pre_f = rd.pre_f };
+-    // the stretches: cut before each Engram layer (TF_DS_ENGRAM_SPLIT on), its rows read on the host before it
+-    var li: usize = 0;
+-    var sn: u32 = 0;
+-    var next_engram: usize = 1; // slot 0 was already submitted before Stretch 0
+     try rd.clock(e, Round.clock_start);
+     rd.launch_mark = cuda.launch.count;
+-    while (li < w.layers.len) : (sn += 1) {
+-        var end = li + 1;
+-        while (end < w.layers.len and w.layers[end].engram_wkv == null) end += 1;
+-        if (w.layers[li].engram_wkv != null) {
+-            const eh_ptr = eh orelse return error.NoEngramTables;
+-            try engramLand(e, rd, eh_ptr, &ah, li);
+-        }
++    if (use_gate) {
++        // TF_DS_ENGRAM_GATE=1: all 40 layers + head in ONE continuous CUDA Graph; GPU polls ctl[1+j] at Engram layers
+         try rd.clock(e, Round.clock_wait);
+         if (graphs) |g| {
+-            try g.run(.{ .rows = @intCast(R), .bucket = rd.bucket, .stretch = sn, .mode = @intFromEnum(rd.smode) }, e, rd, ch, cs, rings, &cy, li, end);
+-        } else try stretch(e, rd, ch, cs, rings, &cy, li, end, probe);
++            try g.run(.{ .rows = @intCast(R), .bucket = rd.bucket, .stretch = 0, .mode = @intFromEnum(rd.smode) }, e, rd, ch, cs, rings, &cy, 0, w.layers.len);
++        } else try stretch(e, rd, ch, cs, rings, &cy, 0, w.layers.len, probe);
+         try rd.clock(e, Round.clock_tail);
+-        // Once Stretch 1 (or any stretch starting at an Engram layer) has launched onto GPU, submit the NEXT Engram
+-        // layer's AIO so its reads run completely in parallel with the multi-layer stretch (~10 ms) without contending
+-        // with the urgent Layer 1 reads during Stretch 0 (~0.7 ms).
+-        if (ah.aio and w.layers[li].engram_wkv != null and next_engram < n_engram) {
+-            try engramSubmit(e, eh orelse return error.NoEngramTables, &ah, next_engram);
+-            next_engram += 1;
++    } else {
++        // the stretches: cut before each Engram layer (TF_DS_ENGRAM_SPLIT on), its rows read on the host before it
++        var li: usize = 0;
++        var sn: u32 = 0;
++        var next_engram: usize = 1; // slot 0 was already submitted before Stretch 0
++        while (li < w.layers.len) : (sn += 1) {
++            var end = li + 1;
++            while (end < w.layers.len and w.layers[end].engram_wkv == null) end += 1;
++            if (w.layers[li].engram_wkv != null) {
++                const eh_ptr = eh orelse return error.NoEngramTables;
++                try engramLand(e, rd, eh_ptr, &ah, li);
++            }
++            try rd.clock(e, Round.clock_wait);
++            if (graphs) |g| {
++                try g.run(.{ .rows = @intCast(R), .bucket = rd.bucket, .stretch = sn, .mode = @intFromEnum(rd.smode) }, e, rd, ch, cs, rings, &cy, li, end);
++            } else try stretch(e, rd, ch, cs, rings, &cy, li, end, probe);
++            try rd.clock(e, Round.clock_tail);
++            // Once Stretch 1 (or any stretch starting at an Engram layer) has launched onto GPU, submit the NEXT Engram
++            // layer's AIO so its reads run completely in parallel with the multi-layer stretch (~10 ms) without contending
++            // with the urgent Layer 1 reads during Stretch 0 (~0.7 ms).
++            if (ah.aio and w.layers[li].engram_wkv != null and next_engram < n_engram) {
++                try engramSubmit(e, eh orelse return error.NoEngramTables, &ah, next_engram);
++                next_engram += 1;
++            }
++            li = end;
+         }
+-        li = end;
+     }
+     if (graphs != null) {
+         try Probe.check(probe, .logits, w.layers.len, rd.logits);
+@@ -1633,9 +1651,16 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
+         rd.cur_ratio = lay.ratio;
+         if (lay.engram_wkv) |ew| {
+             if (pending) |gp| {
++                // Single-graph mode: previous layer's FFN mix forked Sinkhorn onto rd.side to write rd.post/rd.comb;
++                // join rd.side BEFORE hcPost reads them! (No-op in 3-stretch mode where rd.side_out is already false.)
++                try rd.joinSide(e);
+                 try tri_basic.hcPost(t, gp, h, rd.post, rd.comb, h, e.world, R, d);
+                 pending = null;
+             }
++            if (rd.egate) |g| {
++                const j = std.mem.indexOfScalar(u16, c.engram_layers.slice(), @intCast(l)) orelse return error.NotAnEngramLayer;
++                try e.ops.engramGateCopy(e.s, g.ctl_dev, engram_gate.ctl_ready + j, engram_gate.ctl_err, g.layerBaseDev(j), g.slot_bytes, rd.e_in, g.copyBytes(R), g.timeout_ns);
++            }
+             try prompt.grouped(e, ch, R, &.{ew}, &.{rd.e_in}, &.{ew.k}, &.{rd.ek}, &.{ew.n}, &.{.f32});
+             try Probe.check(probe, .engram_proj, l, rd.ek);
+             const en = if (e.two) |tw| tw.engramWidth() else ew.n;
