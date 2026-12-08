@@ -1,0 +1,179 @@
+From: Antigravity <bot@local>
+Subject: [PATCH] dsv41: TF_DS_DRAFT_ROW_MS prices marginal draft rows separately in multi-stream allocation (ported from 4-Spark 0024)
+
+When TF_DS_DRAFT_ROW_MS=d (> 0) is set on rank 0, shared rounds price the base forward at the
+streams' row count plus d ms for each additional draft/forced row, matching the lower marginal cost
+of intra-stream draft rows sharing active experts. Unset or 0 keeps the exact existing table lookup.
+diff --git a/zig/src/core/lanes/allocate.zig b/zig/src/core/lanes/allocate.zig
+index ae4fe80..584dc83 100644
+--- a/zig/src/core/lanes/allocate.zig
++++ b/zig/src/core/lanes/allocate.zig
+@@ -7,6 +7,13 @@ pub const Cost = struct { width: u32, ms: f64 };
+ 
+ /// Draft prefixes per stream with the most expected tokens a ms; fixed rows always run. Caller frees.
+ pub fn allocate(gpa: Allocator, fixed: []const u32, probs: []const []const f64, costs: *const Table, overhead_ms: f64, max_rows: u64) ![]u32 {
++    return allocateRows(gpa, fixed, probs, costs, overhead_ms, max_rows, 0.0, 0);
++}
++
++/// allocate with draft rows priced apart (TF_DS_DRAFT_ROW_MS > 0): a round's forward as `costs` at its
++/// `streams` (pending rows of different streams) plus `draft_row_ms` for every additional draft/forced row;
++/// 0.0 keeps `costs` at total rows, as before.
++pub fn allocateRows(gpa: Allocator, fixed: []const u32, probs: []const []const f64, costs: *const Table, overhead_ms: f64, max_rows: u64, draft_row_ms: f64, streams: u64) ![]u32 {
+     const counts = try gpa.alloc(u32, probs.len);
+     defer gpa.free(counts);
+     const best_counts = try gpa.alloc(u32, probs.len);
+@@ -16,7 +23,8 @@ pub fn allocate(gpa: Allocator, fixed: []const u32, probs: []const []const f64,
+     for (fixed) |f| rows += f;
+     var expected: f64 = @floatFromInt(rows);
+     const timed = !costs.empty();
+-    var best = rate(costs, timed, rows, expected, overhead_ms);
++    const base = if (streams > 0) @min(streams, rows) else rows;
++    var best = rateRows(costs, timed, base, rows, expected, overhead_ms, draft_row_ms);
+     while (rows < max_rows) {
+         // the likeliest next node, ties to the lowest stream (Python's heapq of (-p, stream))
+         var pick: ?usize = null;
+@@ -33,7 +41,7 @@ pub fn allocate(gpa: Allocator, fixed: []const u32, probs: []const []const f64,
+         counts[s] += 1;
+         rows += 1;
+         expected += pick_p;
+-        const now = rate(costs, timed, rows, expected, overhead_ms);
++        const now = rateRows(costs, timed, base, rows, expected, overhead_ms, draft_row_ms);
+         if (now > best) {
+             best = now;
+             @memcpy(best_counts, counts);
+@@ -42,6 +50,13 @@ pub fn allocate(gpa: Allocator, fixed: []const u32, probs: []const []const f64,
+     return best_counts;
+ }
+ 
++fn rateRows(costs: *const Table, timed: bool, base: u64, total: u64, expected: f64, overhead_ms: f64, draft_row_ms: f64) f64 {
++    if (draft_row_ms <= 0.0) return rate(costs, timed, total, expected, overhead_ms);
++    var cost: f64 = 1.0;
++    if (timed) cost = (costs.get(@intCast(base)) orelse return -1.0) + draft_row_ms * @as(f64, @floatFromInt(total - base));
++    return expected / (cost + overhead_ms);
++}
++
+ fn rate(costs: *const Table, timed: bool, total: u64, expected: f64, overhead_ms: f64) f64 {
+     var cost: f64 = 1.0;
+     if (timed) cost = costs.get(@intCast(total)) orelse return -1.0;
+@@ -122,3 +137,18 @@ test "extendCosts interpolates and extrapolates" {
+     try std.testing.expectEqual(@as(?f64, 6.0), t.get(3));
+     try std.testing.expectEqual(@as(?f64, 12.0), t.get(6));
+ }
++
++test "allocateRows with draft_row_ms=0 matches allocate, and prices marginal rows when positive" {
++    const gpa = std.testing.allocator;
++    var t = try extendCosts(gpa, &.{ .{ .width = 2, .ms = 35.0 }, .{ .width = 8, .ms = 60.0 } }, 8);
++    defer t.deinit(gpa);
++    const probs = [_][]const f64{ &.{ 0.85, 0.70, 0.55 }, &.{ 0.80, 0.65, 0.50 } };
++    const c0 = try allocate(gpa, &.{ 1, 1 }, &probs, &t, 5.0, 8);
++    defer gpa.free(c0);
++    const c1 = try allocateRows(gpa, &.{ 1, 1 }, &probs, &t, 5.0, 8, 0.0, 2);
++    defer gpa.free(c1);
++    try std.testing.expectEqualSlices(u32, c0, c1);
++    const c2 = try allocateRows(gpa, &.{ 1, 1 }, &probs, &t, 5.0, 8, 2.5, 2);
++    defer gpa.free(c2);
++    try std.testing.expect(c2[0] + c2[1] >= c0[0] + c0[1]);
++}
+diff --git a/zig/src/core/lanes/config.zig b/zig/src/core/lanes/config.zig
+index c948c9a..bcc2d69 100644
+--- a/zig/src/core/lanes/config.zig
++++ b/zig/src/core/lanes/config.zig
+@@ -15,6 +15,7 @@ pub const Model = struct {
+     solo_head_overhead_ms: ?f64 = null, // fixed overhead for a lone head window; null keeps the live estimate
+     draft_cal: f64 = 0.0, // the weight of a round in each stream's realised-over-predicted draft survival (0: off)
+     cal_log: u32 = 0, // print every n-th calibrated verify of a stream to stderr (0: off)
++    draft_row_ms: f64 = 0.0, // A3 (TF_DS_DRAFT_ROW_MS): a draft row's ms apart from the streams' rows (0: shared_costs by total rows)
+     copy_proposals: bool = true, // suffix-lookup copy windows; false opts a backend out
+     exact_width: u32 = 1, // the widest window that reproduces one-token steps bit for bit
+     first_copy_rows: u32 = 0, // a lone stream's first copy window (0: the exact width)
+@@ -42,6 +43,7 @@ pub const Config = struct {
+     solo_head_overhead_ms: ?f64 = null, // fixed overhead for a lone head window; null keeps the live estimate
+     draft_cal: f64 = 0.0, // Model.draft_cal
+     cal_log: u32 = 0, // Model.cal_log
++    draft_row_ms: f64 = 0.0,
+     copy_proposals: bool = true, // suffix-lookup copy windows; false opts a backend out
+     family_width: u32,
+     max_copy: u32,
+@@ -131,6 +133,7 @@ pub const Config = struct {
+             .solo_head_overhead_ms = m.solo_head_overhead_ms,
+             .draft_cal = m.draft_cal,
+             .cal_log = m.cal_log,
++            .draft_row_ms = m.draft_row_ms,
+             .copy_proposals = m.copy_proposals,
+         };
+     }
+diff --git a/zig/src/core/lanes/depth.zig b/zig/src/core/lanes/depth.zig
+index e3653cf..38fc956 100644
+--- a/zig/src/core/lanes/depth.zig
++++ b/zig/src/core/lanes/depth.zig
+@@ -54,6 +54,7 @@ pub const Rule = struct {
+     shared_costs: *const Table,
+     mtp_step_ms: f64,
+     plain_guard: bool,
++    draft_row_ms: f64 = 0.0, // A3 (TF_DS_DRAFT_ROW_MS): a draft row's ms apart from the streams' rows (0: the table alone)
+     node_probabilities: bool,
+     batch_rows: u32,
+     round_ms: Table = .{}, // a round's wall time by drafts, shared by every stream
+@@ -247,7 +248,10 @@ pub const Rule = struct {
+     }
+ 
+     pub fn observeOverhead(r: *Rule, streams: u32, rows: u64, ms: f64) !void {
+-        const forward = r.shared_costs.get(@intCast(rows)) orelse return;
++        const forward = if (r.draft_row_ms > 0.0 and rows >= streams)
++            (r.shared_costs.get(@intCast(streams)) orelse return) + r.draft_row_ms * @as(f64, @floatFromInt(rows - streams))
++        else
++            r.shared_costs.get(@intCast(rows)) orelse return;
+         const extra = if (ms - forward > 0.0) ms - forward else 0.0;
+         for (r.overhead.items) |*o| {
+             if (o.streams == streams) {
+diff --git a/zig/src/core/lanes/engine.zig b/zig/src/core/lanes/engine.zig
+index 97e6e97..59df340 100644
+--- a/zig/src/core/lanes/engine.zig
++++ b/zig/src/core/lanes/engine.zig
+@@ -61,6 +61,7 @@ pub const Engine = struct {
+                 .shared_costs = &cfg.shared_costs,
+                 .mtp_step_ms = cfg.mtp_step_ms,
+                 .plain_guard = cfg.plain_guard,
++                .draft_row_ms = cfg.draft_row_ms,
+                 .node_probabilities = cfg.node_probabilities,
+                 .batch_rows = cfg.batch_rows,
+             },
+diff --git a/zig/src/core/lanes/windows.zig b/zig/src/core/lanes/windows.zig
+index 0b1a968..011ad9b 100644
+--- a/zig/src/core/lanes/windows.zig
++++ b/zig/src/core/lanes/windows.zig
+@@ -177,7 +177,7 @@ pub fn allocate(e: *Engine, plans: []Plan) !void {
+         }
+     }
+     const overhead = soloHeadOverhead(e.cfg.solo_head_overhead_ms, e.rule.overheadMs(plans.len), e.alone, plans.len, if (plans.len > 0) plans[0].kind else .none);
+-    const counts = try alloc.allocate(a, fixed, probs, &e.cfg.shared_costs, overhead, @max(plans.len, e.cfg.batch_rows));
++    const counts = try alloc.allocateRows(a, fixed, probs, &e.cfg.shared_costs, overhead, @max(plans.len, e.cfg.batch_rows), e.rule.draft_row_ms, plans.len);
+     for (plans, probs, counts, raw) |*p, chances, c, rw| {
+         if (p.kind == .head) p.stream.granted = c;
+         if (e.cfg.draft_cal > 0.0) p.stream.predict(if (p.kind == .head) rw[0..c] else &.{});
+diff --git a/zig/src/families/dsv41/lanes.zig b/zig/src/families/dsv41/lanes.zig
+index 72c94a1..552ee40 100644
+--- a/zig/src/families/dsv41/lanes.zig
++++ b/zig/src/families/dsv41/lanes.zig
+@@ -553,6 +553,7 @@ pub const Lanes = struct {
+             .solo_head_overhead_ms = if (drafting and self.solo_overhead) draft.draft_ms else null, // opt-in: the Python engine's fixed draft allowance
+             .draft_cal = self.draft_cal,
+             .cal_log = self.cal_log,
++            .draft_row_ms = draftRowMs(),
+             .copy_proposals = !(drafting and self.no_copies), // opt-in: the draft head proposes; the Python engine makes no copies either
+             .streams_exact = true,
+             .hidden_rows = true,
+@@ -568,6 +569,13 @@ pub const Lanes = struct {
+         return @ptrCast(@alignCast(ptr));
+     }
+ 
++    /// TF_DS_DRAFT_ROW_MS=d: A3, the shared rounds' draft rows priced at d ms each apart from the streams' rows (the
++    /// round table at the streams' count). Unset or 0: the table at the round's total rows, as before.
++    fn draftRowMs() f64 {
++        const v = std.c.getenv("TF_DS_DRAFT_ROW_MS") orelse return 0.0;
++        return std.fmt.parseFloat(f64, std.mem.span(v)) catch 0.0;
++    }
++
+     fn take(self: *Lanes, token: u32) u64 {
+         const h = self.next;
+         self.drawn[h % ring] = token;

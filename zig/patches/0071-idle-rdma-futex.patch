@@ -1,0 +1,342 @@
+From ab7f19a3e72ac0f9d57fb347113b22e973268cfc Mon Sep 17 00:00:00 2001
+From: bot <bot@local>
+Date: Tue, 8 Dec 2026 17:35:50 +0800
+Subject: [PATCH] 0071
+
+---
+ zig/src/families/dsv41/dsv41.zig     |  1 +
+ zig/src/families/dsv41/idle_gate.zig | 93 ++++++++++++++++++++++++++++
+ zig/src/families/dsv41/lanes.zig     | 57 ++++++++++++++++-
+ zig/src/families/dsv41/native.zig    |  1 +
+ zig/src/families/dsv41/rdma.zig      | 27 +++++++-
+ 5 files changed, 176 insertions(+), 3 deletions(-)
+ create mode 100644 zig/src/families/dsv41/idle_gate.zig
+
+diff --git a/zig/src/families/dsv41/dsv41.zig b/zig/src/families/dsv41/dsv41.zig
+index 27c9fb2..b8d1852 100644
+--- a/zig/src/families/dsv41/dsv41.zig
++++ b/zig/src/families/dsv41/dsv41.zig
+@@ -94,6 +94,7 @@ test {
+     refAll(rdma_seq);
+     refAll(rdma);
+     refAll(rdma_env);
++    refAll(@import("idle_gate.zig"));
+     refAll(exl3_experts2d);
+     refAll(exl3_experts2d_rec);
+     refAll(prompt2d);
+diff --git a/zig/src/families/dsv41/idle_gate.zig b/zig/src/families/dsv41/idle_gate.zig
+new file mode 100644
+index 0000000..c4c8da3
+--- /dev/null
++++ b/zig/src/families/dsv41/idle_gate.zig
+@@ -0,0 +1,93 @@
++//! A CPU-owned idle gate. GPU-written doorbells cannot wake a Linux futex:
++//! the control thread parks only after a world-wide quiescence handshake,
++//! and resumes the proxies before enqueueing the next distributed primitive.
++const std = @import("std");
++const builtin = @import("builtin");
++const linux = std.os.linux;
++
++pub const Gate = struct {
++    parked: std.atomic.Value(u32) = .init(0),
++
++    pub fn park(g: *Gate) void {
++        g.parked.store(1, .release);
++    }
++
++    pub fn wake(g: *Gate) void {
++        if (g.parked.swap(0, .release) == 0) return;
++        if (builtin.os.tag != .linux) return;
++        const rc = linux.futex_3arg(&g.parked.raw, .{ .cmd = .WAKE, .private = true }, 1);
++        if (linux.errno(rc) != .SUCCESS) @panic("RDMA idle futex wake failed");
++    }
++
++    pub fn wait(g: *Gate) error{FutexWaitFailed}!void {
++        if (builtin.os.tag != .linux) return;
++        while (g.parked.load(.acquire) != 0) {
++            // Compare-and-sleep is atomic in the kernel, so resume-before-wait
++            // returns AGAIN rather than losing a wake-up. No timeout/polling.
++            const rc = linux.futex_4arg(&g.parked.raw, .{ .cmd = .WAIT, .private = true }, 1, null);
++            switch (linux.errno(rc)) {
++                .SUCCESS, .INTR, .AGAIN => {},
++                else => return error.FutexWaitFailed,
++            }
++        }
++    }
++};
++
++test "a parked proxy blocks until resumed" {
++    if (builtin.os.tag != .linux) return error.SkipZigTest;
++    const Context = struct {
++        gate: Gate = .{},
++        entered: std.atomic.Value(bool) = .init(false),
++        finished: std.atomic.Value(bool) = .init(false),
++        fn run(c: *@This()) void {
++            c.entered.store(true, .release);
++            c.gate.wait() catch @panic("wait failed");
++            c.finished.store(true, .release);
++        }
++    };
++    var ctx: Context = .{};
++    ctx.gate.park();
++    const thread = try std.Thread.spawn(.{}, Context.run, .{&ctx});
++    defer {
++        ctx.gate.wake();
++        thread.join();
++    }
++    while (!ctx.entered.load(.acquire)) std.Thread.yield() catch {};
++    try std.Io.sleep(std.testing.io, .fromMilliseconds(20), .awake);
++    try std.testing.expect(!ctx.finished.load(.acquire));
++    ctx.gate.wake();
++}
++
++test "resume before wait is not lost" {
++    if (builtin.os.tag != .linux) return error.SkipZigTest;
++    var gate: Gate = .{};
++    for (0..1000) |_| {
++        gate.park();
++        gate.wake();
++        try gate.wait();
++    }
++}
++
++test "repeated cross-thread park and resume preserve wake-ups" {
++    if (builtin.os.tag != .linux) return error.SkipZigTest;
++    const Context = struct {
++        work: Gate = .{},
++        done: Gate = .{},
++        fn run(c: *@This()) void {
++            for (0..1000) |_| {
++                c.work.wait() catch @panic("work wait failed");
++                c.work.park();
++                c.done.wake();
++            }
++        }
++    };
++    var ctx: Context = .{};
++    ctx.work.park();
++    const thread = try std.Thread.spawn(.{}, Context.run, .{&ctx});
++    defer thread.join();
++    for (0..1000) |_| {
++        ctx.done.park();
++        ctx.work.wake();
++        try ctx.done.wait();
++    }
++}
+diff --git a/zig/src/families/dsv41/lanes.zig b/zig/src/families/dsv41/lanes.zig
+index 552ee40..7dc02b6 100644
+--- a/zig/src/families/dsv41/lanes.zig
++++ b/zig/src/families/dsv41/lanes.zig
+@@ -59,7 +59,7 @@ pub var logits_sha = false;
+ /// shard_xfer/shard_finish, the digest checks). Both on together share one rank_wire Leader (Lanes.rw, rank 0) and
+ /// one Follower a follower (PairFollower): one Tracker sees every frame of the pair. (Kind 11, the untracked spill
+ /// notes of round 2, is gone: a frame of it is BadFrame.)
+-pub const Kind = enum(u8) { fill_begin = 1, fill_chunk = 2, verify = 3, pass = 4, snap_save = 5, snap_restore = 6, snap_drop = 7, fill_images = 8, done = 9, rank_wire = 10, fill_resume = 12 };
++pub const Kind = enum(u8) { fill_begin = 1, fill_chunk = 2, verify = 3, pass = 4, snap_save = 5, snap_restore = 6, snap_drop = 7, fill_images = 8, done = 9, rank_wire = 10, fill_resume = 12, rdma_idle = 13 };
+ 
+ comptime {
+     std.debug.assert(@intFromEnum(Kind.rank_wire) == @import("rank_wire.zig").lanes_kind);
+@@ -470,6 +470,7 @@ pub const Lanes = struct {
+     peer: ?link.Link, // rank 1 (null: one rank); every follower gets each frame (Model.followers)
+     vision: ?*@import("vision.zig").Vision = null, // rank 0's tower (a vision checkpoint served with its kit's vision/)
+     step: u64 = 0,
++    rdma_idle: bool = false,
+     wire: Wire = .{},
+     streams: std.AutoHashMapUnmanaged(*const lanes.Stream, Lane) = .empty,
+     wc: [window_rows]lanes.config.Cost = undefined, // the window costs (init)
+@@ -597,6 +598,10 @@ pub const Lanes = struct {
+     }
+ 
+     fn begin(self: *Lanes, kind: Kind) !bool {
++        if (self.rdma_idle and kind != .rdma_idle and kind != .done) {
++            setRdmaIdle(self.m, false);
++            self.rdma_idle = false;
++        }
+         if (self.peer == null) return false;
+         try self.wire.begin(self.gpa, kind, self.step);
+         self.step += 1;
+@@ -607,6 +612,21 @@ pub const Lanes = struct {
+         if (try self.begin(kind)) try self.flush();
+     }
+ 
++    /// Two-phase world-wide idle boundary: no rank parks while another may still need it as an RDMA relay.
++    pub fn idleRdma(self: *Lanes) !void {
++        if (self.peer == null or self.rdma_idle or self.streams.count() != 0 or self.fill != null or self.paused != null or !hasRdma(self.m)) return;
++        self.m.joinAhead();
++        try self.m.ctx.synchronize();
++        try self.send(.rdma_idle);
++        var ack: [64]u8 = undefined;
++        for (self.m.followers()) |l| {
++            if (!std.mem.eql(u8, try l.?.recv(&ack), idle_ready)) return error.BadIdleAck;
++        }
++        for (self.m.followers()) |l| try l.?.send(idle_commit);
++        setRdmaIdle(self.m, true);
++        self.rdma_idle = true;
++    }
++
+     // -- TF_DS_KV_SHARD: kv_lanes.zig drives parts.zig's planner (docs/port/shard-lanes.md) ------------------------
+ 
+     /// TF_DS_KV_SHARD: the parts' planner made and agreed with the followers (hello, shard_layout, shard_set, the
+@@ -1524,13 +1544,33 @@ pub const Lanes = struct {
+         };
+         const kv = self.streams.fetchRemove(s) orelse {
+             if (self.kv) |k| k.forgetKey(@intFromPtr(s)); // (a request that never placed: its refusal record goes)
++            self.idleRdma() catch |err| std.debug.panic("RDMA idle transition failed: {s}", .{@errorName(err)});
+             return;
+         };
+         self.used[kv.value.slot] = false;
+         if (self.kv) |k| k.release(kv.value.id) catch |err| std.log.err("dsv41: the parts' planner kept a released stream: {s}", .{@errorName(err)});
++        self.idleRdma() catch |err| std.debug.panic("RDMA idle transition failed: {s}", .{@errorName(err)});
+     }
+ };
+ 
++const idle_ready = "rdma-idle-ready-v1";
++const idle_commit = "rdma-idle-commit-v1";
++
++fn hasRdma(m: *const Model) bool {
++    return m.ring != null or m.rdma_rings != null;
++}
++
++fn setRdmaIdle(m: *Model, idle: bool) void {
++    if (m.ring) |r| {
++        if (idle) r.park() else r.wake();
++    }
++    if (m.rdma_rings) |rs| {
++        for ([_]*@import("rdma.zig").Ring{ rs.all4, rs.col, rs.pair }) |r| {
++            if (idle) r.park() else r.wake();
++        }
++    }
++}
++
+ /// Prefix survivals: out[j] = the product of sigmoid(conf[i]) for i <= j, in float64 (libm's exp, as chooseK).
+ pub fn survivals(conf: []const f32, out: []f64) void {
+     var surv: f64 = 1.0;
+@@ -1876,6 +1916,7 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
+     }
+     var built: Built = .{};
+     var step: u64 = 0;
++    var rdma_idle = false;
+     var slot: usize = 0;
+     var img_rows: std.ArrayList(u8) = .empty; // a prompt's image rows as their pieces come
+     defer img_rows.deinit(gpa);
+@@ -1913,7 +1954,7 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
+         if (spill) |sd| while (sd.busy() and !try peer.readable(2 * std.time.ns_per_ms)) sd.service(std.time.ns_per_ms);
+         // the next primitive, polled for 20 ms before the read blocks (rank 0 sends it a fraction of a millisecond
+         // after this rank's GPU goes idle in a decode; a sleeping thread would add its core's wake-up to every frame)
+-        var r: Reader = .{ .b = try peer.recvSpin(buf, 20 * std.time.ns_per_ms) };
++        var r: Reader = .{ .b = if (rdma_idle) try peer.recv(buf) else try peer.recvSpin(buf, 20 * std.time.ns_per_ms) };
+         const kind: Kind = switch (try r.int(u8)) {
+             1 => .fill_begin,
+             2 => .fill_chunk,
+@@ -1926,8 +1967,13 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
+             9 => .done,
+             10 => .rank_wire,
+             12 => .fill_resume,
++            13 => .rdma_idle,
+             else => return error.BadFrame,
+         };
++        if (rdma_idle and kind != .rdma_idle and kind != .done) {
++            setRdmaIdle(m, false);
++            rdma_idle = false;
++        }
+         if (try r.int(u64) != step) return error.OutOfStep;
+         step += 1;
+         if (spill) |sd| sd.service(std.time.ns_per_ms); // (rank 0 pumps between its primitives alike)
+@@ -2059,6 +2105,13 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
+             },
+             // one rank_wire Follower a rank, for the spill tier's and the KV parts' frames alike
+             .rank_wire => try (pf orelse return error.SpillNotStarted).onFrame(peer, r.rest()), // (rank 0 runs the spill tier)
++            .rdma_idle => {
++                try m.ctx.synchronize();
++                try peer.send(idle_ready);
++                if (!std.mem.eql(u8, try peer.recv(buf), idle_commit)) return error.BadIdleCommit;
++                setRdmaIdle(m, true);
++                rdma_idle = true;
++            },
+             .done => {
+                 if (spill) |sd| {
+                     const left = sd.flush(sd.flush_ns);
+diff --git a/zig/src/families/dsv41/native.zig b/zig/src/families/dsv41/native.zig
+index 51644e4..fe731a1 100644
+--- a/zig/src/families/dsv41/native.zig
++++ b/zig/src/families/dsv41/native.zig
+@@ -282,6 +282,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
+     const kv_parts: ?lanes.kv_parts.Source = if (st.m.kvs != null) .{ .ctx = &st.lanes, .read = L.kvPartsFn } else null;
+     const pair: ?Pair = if (pair_mode == .exit) .{ .watch = pairWatch, .abort = pairAbort } else null;
+     if (pair != null) std.log.info("dsv41: a broken rank pair ends this server with status {d} for a restart of both ranks (TF_DS_PAIR_BROKEN=degrade: requests fail one by one instead)", .{api.LaneHost.pair_exit_code});
++    try st.lanes.idleRdma();
+     return .{ .backend = st.lanes.backend(), .facts = st.lanes.facts(), .rows = @intCast(st.m.eng.round_rows), .stream_bytes = 0, .ctx = st, .deinit = deinitFn, .snaps = snaps, .vision = if (st.vision) |v| v.hook() else null, .window = window, .tier = tier, .grid = model.chunk_rows, .replay = @intCast(st.m.cfg.window), .kv_parts = kv_parts, .pair = pair, .quiet = quietFn };
+ }
+ 
+diff --git a/zig/src/families/dsv41/rdma.zig b/zig/src/families/dsv41/rdma.zig
+index 9085c65..3490ce0 100644
+--- a/zig/src/families/dsv41/rdma.zig
++++ b/zig/src/families/dsv41/rdma.zig
+@@ -9,6 +9,7 @@ const std = @import("std");
+ const cuda = @import("cuda");
+ const fabric = @import("fabric");
+ const seqs = @import("rdma_seq.zig");
++const IdleGate = @import("idle_gate.zig").Gate;
+ const env = @import("rdma_env.zig");
+ 
+ const vabi = fabric.verbs_abi;
+@@ -238,6 +239,7 @@ pub const Ring = struct {
+     nd: u32 = 0,
+     peers: [max_ranks]Peer = @splat(.{}),
+     proxy: ?std.Thread = null,
++    idle_gate: IdleGate = .{},
+     running: std.atomic.Value(bool) = .init(false),
+     failed: std.atomic.Value(bool) = .init(false),
+     why: [128]u8 = @splat(0),
+@@ -406,10 +408,22 @@ pub const Ring = struct {
+     }
+ 
+     pub fn stop(r: *Ring) void {
+-        if (r.running.swap(false, .acq_rel)) if (r.proxy) |t| t.join();
++        if (r.running.swap(false, .acq_rel)) {
++            r.idle_gate.wake();
++            if (r.proxy) |t| t.join();
++        }
+         r.proxy = null;
+     }
+ 
++    /// Only the CPU control protocol calls these at globally quiescent boundaries.
++    pub fn park(r: *Ring) void {
++        r.idle_gate.park();
++    }
++
++    pub fn wake(r: *Ring) void {
++        r.idle_gate.wake();
++    }
++
+     /// Every wait on this rank gives up from now on (a watchdog lost a peer); `failure` says why.
+     pub fn abort(r: *Ring, why: []const u8) void {
+         r.fail(why);
+@@ -426,6 +440,7 @@ pub const Ring = struct {
+             @memcpy(r.why[0..n], why[0..n]);
+         }
+         @atomicStore(u64, r.abortWord(), 1, .release);
++        r.idle_gate.wake();
+     }
+ 
+     fn proxyLoop(r: *Ring) void {
+@@ -445,6 +460,16 @@ pub const Ring = struct {
+         var quiet_since: u64 = monotonicNs();
+         var drowsy = false;
+         while (r.running.load(.monotonic)) {
++            if (r.idle_gate.parked.load(.acquire) != 0) {
++                r.idle_gate.wait() catch {
++                    r.fail("RDMA idle futex wait failed");
++                    return;
++                };
++                if (!r.running.load(.acquire)) break;
++                quiet = 0;
++                quiet_since = monotonicNs();
++                drowsy = false;
++            }
+             const ring = @atomicLoad(u64, r.doorbell(), .acquire);
+             var busy = posted < ring;
+             while (posted < ring) {
+-- 
+2.56.1
+
