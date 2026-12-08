@@ -1,17 +1,10 @@
-From ab7f19a3e72ac0f9d57fb347113b22e973268cfc Mon Sep 17 00:00:00 2001
-From: bot <bot@local>
-Date: Tue, 8 Dec 2026 17:35:50 +0800
-Subject: [PATCH] 0071
+From: Antigravity <bot@local>
+Subject: [PATCH] dsv41: park RDMA proxy threads on Linux futex at idle boundaries (ported from 4-Spark 0034 + control-frame filter)
 
----
- zig/src/families/dsv41/dsv41.zig     |  1 +
- zig/src/families/dsv41/idle_gate.zig | 93 ++++++++++++++++++++++++++++
- zig/src/families/dsv41/lanes.zig     | 57 ++++++++++++++++-
- zig/src/families/dsv41/native.zig    |  1 +
- zig/src/families/dsv41/rdma.zig      | 27 +++++++-
- 5 files changed, 176 insertions(+), 3 deletions(-)
- create mode 100644 zig/src/families/dsv41/idle_gate.zig
-
+Replaces the idle nap spin loop with a Linux futex(WAIT) idle gate parked across
+all ranks once the last stream finishes and unparked on the next work frame.
+Control-only TCP frames (.rank_wire spill tier heartbeats/publishes, .snap_drop,
+.rdma_idle, .done) do not wake parked RDMA proxy threads.
 diff --git a/zig/src/families/dsv41/dsv41.zig b/zig/src/families/dsv41/dsv41.zig
 index 27c9fb2..b8d1852 100644
 --- a/zig/src/families/dsv41/dsv41.zig
@@ -124,7 +117,7 @@ index 0000000..c4c8da3
 +    }
 +}
 diff --git a/zig/src/families/dsv41/lanes.zig b/zig/src/families/dsv41/lanes.zig
-index 552ee40..7dc02b6 100644
+index 552ee40..51cbd44 100644
 --- a/zig/src/families/dsv41/lanes.zig
 +++ b/zig/src/families/dsv41/lanes.zig
 @@ -59,7 +59,7 @@ pub var logits_sha = false;
@@ -148,7 +141,7 @@ index 552ee40..7dc02b6 100644
      }
  
      fn begin(self: *Lanes, kind: Kind) !bool {
-+        if (self.rdma_idle and kind != .rdma_idle and kind != .done) {
++        if (self.rdma_idle and wakesRdma(kind)) {
 +            setRdmaIdle(self.m, false);
 +            self.rdma_idle = false;
 +        }
@@ -177,7 +170,7 @@ index 552ee40..7dc02b6 100644
      // -- TF_DS_KV_SHARD: kv_lanes.zig drives parts.zig's planner (docs/port/shard-lanes.md) ------------------------
  
      /// TF_DS_KV_SHARD: the parts' planner made and agreed with the followers (hello, shard_layout, shard_set, the
-@@ -1524,13 +1544,33 @@ pub const Lanes = struct {
+@@ -1524,13 +1544,42 @@ pub const Lanes = struct {
          };
          const kv = self.streams.fetchRemove(s) orelse {
              if (self.kv) |k| k.forgetKey(@intFromPtr(s)); // (a request that never placed: its refusal record goes)
@@ -192,6 +185,15 @@ index 552ee40..7dc02b6 100644
  
 +const idle_ready = "rdma-idle-ready-v1";
 +const idle_commit = "rdma-idle-commit-v1";
++
++/// Control-only TCP frames (spill tier rank_wire heartbeats/publishes, snap_drop, idle handshake, shutdown)
++/// never touch the RDMA decode rings, so they must not wake parked RDMA proxy threads back to spinning/napping.
++pub fn wakesRdma(kind: Kind) bool {
++    return switch (kind) {
++        .rdma_idle, .done, .rank_wire, .snap_drop => false,
++        else => true,
++    };
++}
 +
 +fn hasRdma(m: *const Model) bool {
 +    return m.ring != null or m.rdma_rings != null;
@@ -211,7 +213,7 @@ index 552ee40..7dc02b6 100644
  /// Prefix survivals: out[j] = the product of sigmoid(conf[i]) for i <= j, in float64 (libm's exp, as chooseK).
  pub fn survivals(conf: []const f32, out: []f64) void {
      var surv: f64 = 1.0;
-@@ -1876,6 +1916,7 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
+@@ -1876,6 +1925,7 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
      }
      var built: Built = .{};
      var step: u64 = 0;
@@ -219,7 +221,7 @@ index 552ee40..7dc02b6 100644
      var slot: usize = 0;
      var img_rows: std.ArrayList(u8) = .empty; // a prompt's image rows as their pieces come
      defer img_rows.deinit(gpa);
-@@ -1913,7 +1954,7 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
+@@ -1913,7 +1963,7 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
          if (spill) |sd| while (sd.busy() and !try peer.readable(2 * std.time.ns_per_ms)) sd.service(std.time.ns_per_ms);
          // the next primitive, polled for 20 ms before the read blocks (rank 0 sends it a fraction of a millisecond
          // after this rank's GPU goes idle in a decode; a sleeping thread would add its core's wake-up to every frame)
@@ -228,21 +230,21 @@ index 552ee40..7dc02b6 100644
          const kind: Kind = switch (try r.int(u8)) {
              1 => .fill_begin,
              2 => .fill_chunk,
-@@ -1926,8 +1967,13 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
+@@ -1926,8 +1976,13 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
              9 => .done,
              10 => .rank_wire,
              12 => .fill_resume,
 +            13 => .rdma_idle,
              else => return error.BadFrame,
          };
-+        if (rdma_idle and kind != .rdma_idle and kind != .done) {
++        if (rdma_idle and wakesRdma(kind)) {
 +            setRdmaIdle(m, false);
 +            rdma_idle = false;
 +        }
          if (try r.int(u64) != step) return error.OutOfStep;
          step += 1;
          if (spill) |sd| sd.service(std.time.ns_per_ms); // (rank 0 pumps between its primitives alike)
-@@ -2059,6 +2105,13 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
+@@ -2059,6 +2114,13 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
              },
              // one rank_wire Follower a rank, for the spill tier's and the KV parts' frames alike
              .rank_wire => try (pf orelse return error.SpillNotStarted).onFrame(peer, r.rest()), // (rank 0 runs the spill tier)
@@ -256,6 +258,22 @@ index 552ee40..7dc02b6 100644
              .done => {
                  if (spill) |sd| {
                      const left = sd.flush(sd.flush_ns);
+@@ -2765,3 +2827,15 @@ test "spill + shard: an owner-sharded reserve lands only on the follower planner
+     other.generation = 0;
+     try std.testing.expectError(error.SpillNotAgreed, pf.reserve(h, other));
+ }
++
++test "wakesRdma keeps parked RDMA asleep on control-only TCP frames" {
++    try std.testing.expect(!wakesRdma(.rdma_idle));
++    try std.testing.expect(!wakesRdma(.done));
++    try std.testing.expect(!wakesRdma(.rank_wire));
++    try std.testing.expect(!wakesRdma(.snap_drop));
++    try std.testing.expect(wakesRdma(.verify));
++    try std.testing.expect(wakesRdma(.pass));
++    try std.testing.expect(wakesRdma(.fill_begin));
++    try std.testing.expect(wakesRdma(.fill_chunk));
++    try std.testing.expect(wakesRdma(.snap_restore));
++}
 diff --git a/zig/src/families/dsv41/native.zig b/zig/src/families/dsv41/native.zig
 index 51644e4..fe731a1 100644
 --- a/zig/src/families/dsv41/native.zig
@@ -337,6 +355,3 @@ index 9085c65..3490ce0 100644
              const ring = @atomicLoad(u64, r.doorbell(), .acquire);
              var busy = posted < ring;
              while (posted < ring) {
--- 
-2.56.1
-

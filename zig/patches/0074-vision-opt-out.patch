@@ -1,0 +1,73 @@
+From: Antigravity <bot@local>
+Subject: [PATCH] dsv41: add TF_DS_VISION=0 to skip loading the vision tower (cherry-picked from upstream 53eac52bb)
+
+Unset, empty, or 1 keeps the vision tower loaded (default, unchanged).
+Setting TF_DS_VISION=0 serves text-only without loading the vision tower on rank 0
+to reclaim host/GPU memory when image inputs are not needed.
+diff --git a/zig/src/families/dsv41/native.zig b/zig/src/families/dsv41/native.zig
+index fe731a1..3801e33 100644
+--- a/zig/src/families/dsv41/native.zig
++++ b/zig/src/families/dsv41/native.zig
+@@ -35,6 +35,7 @@
+ //!                                               predicted drafts (unset or 0: off; core/lanes/windows.zig)
+ //!   TF_DS_T25_CAL_LOG                           print every n-th calibrated verify of a stream to stderr (unset or 0: off)
+ //!   TF_DS_NO_COPIES=1                           a drafted stream proposes no suffix-lookup copy windows
++//!   TF_DS_VISION=0                              a vision checkpoint text only: no tower on rank 0, images refused
+ //!   TF_DS_POOL=P, TF_DS_WINDOW=W                (0008, pool.zig) the pool's positions, every stream's extents
+ //!                                               together (unset: the context), and the window a request may use
+ //!                                               (rank 0: the context; a follower without it takes rank 0's);
+@@ -171,6 +172,14 @@ fn nonEmpty(v: ?[]const u8) ?[]const u8 {
+     return if (s.len == 0) null else s;
+ }
+ 
++/// TF_DS_VISION: unset, empty or 1 loads the vision tower, 0 serves text only; anything else is refused.
++pub fn visionOn(v: ?[]const u8) error{BadVision}!bool {
++    const s = nonEmpty(v) orelse return true;
++    if (std.mem.eql(u8, s, "1")) return true;
++    if (std.mem.eql(u8, s, "0")) return false;
++    return error.BadVision;
++}
++
+ /// The device bytes this rank's weights take, for the host's memory check: its file in TF_DS_RANK_CACHE (the
+ /// checkpoint holds both ranks'); 0 when there is none to read (open then says what to set).
+ pub fn weightBytes(io: std.Io, dir: []const u8) u64 {
+@@ -195,6 +204,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
+     const arena_gib = if (getenv("TF_DS_ARENA_GIB")) |t| std.fmt.parseInt(usize, t, 10) catch return error.BadArena else 0;
+     if (o.spill != null) try spillPreflight(getenvFn); // (before the staging, the weights and the pool)
+     const pair_mode = try pairMode(getenvFn); // (a bad value refused before anything loads)
++    const tower = try visionOn(getenv("TF_DS_VISION")); // (read before the weights load: a bad value fails in seconds)
+     const st = try gpa.create(State);
+     errdefer gpa.destroy(st);
+     st.gpa = gpa;
+@@ -267,7 +277,8 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
+     st.lanes.no_copies = if (getenv("TF_DS_NO_COPIES")) |v| !std.mem.eql(u8, v, "0") else false;
+     // a vision checkpoint's tower on this rank, from the kit's vision/ (torch's attention cubin, the routing bias)
+     st.vision = null;
+-    if (st.m.cfg.vision) st.vision = try vision_mod.Vision.open(gpa, io, st.m, dir, getenv("TF_DS_KIT").?);
++    if (st.m.cfg.vision and tower) st.vision = try vision_mod.Vision.open(gpa, io, st.m, dir, getenv("TF_DS_KIT").?);
++    if (st.m.cfg.vision and !tower) std.debug.print("{{\"vision\": \"off (TF_DS_VISION=0): no tower, image inputs are refused\"}}\n", .{});
+     errdefer if (st.vision) |v| v.close();
+     st.lanes.vision = st.vision;
+     // the pool is the model's (preallocated): a stream takes no device memory of its own
+@@ -653,6 +664,7 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
+         error.ContextFull => "the streams' prompts and budgets fill the context's pool: lower max_tokens, or retry when a stream ends",
+         error.PromptTooLong => "the prompt and its max_tokens do not fit the context window",
+         error.NoVisionKit => "this checkpoint reads images: its kit (TF_DS_KIT) needs vision/torch_fmha_sm120.cubin and vision/gate_bias_vl.safetensors",
++        error.BadVision => "TF_DS_VISION: 0 serves a vision checkpoint text only (no tower; image inputs refused), 1 or unset loads the tower",
+         error.BadPool => "TF_DS_POOL (rank 1: --pool): the pool's positions, a whole number of at least the context (unset: the context)",
+         error.BadWindow => "TF_DS_WINDOW: the positions one request may use, a whole number; on rank 0 it must be --context (start.sh sets both from CONTEXT)",
+         error.BadKvShard => "TF_DS_KV_SHARD: 1 (on) or 0 (off)",
+@@ -946,3 +958,13 @@ test "a follower killed mid-round: the link watch stops the collectives and the
+     try std.testing.expect(!host.pair_drain);
+     try std.testing.expectEqual(api.LaneHost.pair_exit_code, stuck.code.load(.acquire));
+ }
++
++test "TF_DS_VISION: 0 leaves the tower out, 1 or unset or empty loads the tower, any other value is refused and named" {
++    try std.testing.expect(try visionOn(null));
++    try std.testing.expect(try visionOn(""));
++    try std.testing.expect(try visionOn("1"));
++    try std.testing.expect(!try visionOn("0"));
++    for ([_][]const u8{ "off", "false", "no", " 0", "0 ", "00", "2", "yes" }) |v| try std.testing.expectError(error.BadVision, visionOn(v));
++    const text = explain(null, error.BadVision).?;
++    try std.testing.expect(std.mem.indexOf(u8, text, "TF_DS_VISION") != null and std.mem.indexOf(u8, text, "0 serves") != null);
++}

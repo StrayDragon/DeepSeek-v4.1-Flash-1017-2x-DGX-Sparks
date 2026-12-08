@@ -215,15 +215,18 @@ if [[ ! -s "$KIT_DIR/kit/vision/gate_bias_vl.safetensors" ]]; then
   in_hf --entrypoint python3 "$IMAGE" $TOOLS/make_bias_vl.py "$SNAP_C" "$KIT_IN/vision/gate_bias_vl.safetensors" >/dev/null ||
     die "could not make the image routing bias: does $MODEL_ID hold the gates' bias_vl tensors?"
 fi
-# every file MANIFEST lists, by sha256; the image bias is 1017's own, so it alone may differ from the release the kit was made for
+# every file SHA256SUMS (v0.7.5+) or MANIFEST (v0.6.x) lists, by sha256; the image bias is 1017's own, so it alone may differ
+KIT_SUMS="$KIT_DIR/kit/MANIFEST"
+[[ -f "$KIT_DIR/kit/SHA256SUMS" ]] && KIT_SUMS="$KIT_DIR/kit/SHA256SUMS"
 bad=(); n=0
 while read -r sum path; do
+  [[ -z "$sum" || "$sum" == \#* ]] && continue
   n=$((n + 1))
   if [[ ! -f "$KIT_DIR/kit/$path" ]]; then bad+=("missing: $path"); continue; fi
   [[ "$(sha256sum "$KIT_DIR/kit/$path" | cut -d' ' -f1)" == "$sum" ]] || bad+=("differs: $path")
-done < "$KIT_DIR/kit/MANIFEST"
-for b in "${bad[@]}"; do [[ "$b" == "differs: vision/gate_bias_vl.safetensors" ]] || die "the kit does not check out ($b): $KIT_DIR/kit/MANIFEST"; done
-log "Kit: $((n - ${#bad[@]})) of $n files match MANIFEST$( (( ${#bad[@]} )) && echo "; the image bias is 1017's own")"
+done < "$KIT_SUMS"
+for b in "${bad[@]}"; do [[ "$b" == "differs: vision/gate_bias_vl.safetensors" ]] || die "the kit does not check out ($b): $KIT_SUMS"; done
+log "Kit: $((n - ${#bad[@]})) of $n files match $(basename "$KIT_SUMS")$( (( ${#bad[@]} )) && echo "; the image bias is 1017's own")"
 
 # ---------------------------------------------------------------- 5. token map, rank 0's weight file, the served folder
 mkdir -p "$DATA_DIR/rank-cache"

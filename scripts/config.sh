@@ -84,7 +84,7 @@ INPUTS_REF="${INPUTS_REF:-59402086381a42c74d53053443224eec2790b4c5}"
 # tower's attention kernel): the kit/ of BertholomusAI's two-node recipe, checked against its MANIFEST; the RoPE tables
 # and the image routing bias are made from the checkpoint.
 KIT_REPO="${KIT_REPO:-https://github.com/bertholomus/deepseek-v4.1-tensorfold-tp2-2xgb10.git}"
-KIT_REF="${KIT_REF:-abe07c7d509a0199cc7fec15263be2aa52ac652f}"
+KIT_REF="${KIT_REF:-fdde3285fd761add38e6d4f703f5402936f37220}"
 ZIG_VERSION="${ZIG_VERSION:-0.17.0}"
 ZIG_SHA256="${ZIG_SHA256:-9e8d11661d4ae3bd57702a3832781e23ad151dde5798e16a5ccd503f65234ff8}"   # zig-aarch64-linux-0.17.0.tar.xz
 # Where zig/Dockerfile downloads the compiler: these community mirrors first (space-separated; each serves
@@ -130,7 +130,7 @@ CONTEXT="${CONTEXT:-1048576}"
 # 1,062 MiB a rank against 1,783 MiB replicated; decode 1-4% slower). Empty with KV_SHARD=1: the pool it needs (2,101,248 at 1,048,576).
 POOL="${POOL:-}"
 PARALLEL="${PARALLEL:-4}"              # requests at once (the engine's streams, TF_DS_STREAMS; the family measured 4)
-ROUND_ROWS="${ROUND_ROWS:-}"           # empty or 16: the pinned kit only has row kernels through 16 (issue #23)
+ROUND_ROWS="${ROUND_ROWS:-}"           # empty (16) or 16..48: v0.7.5 kit provides wide-row kernels
 MAX_TOKENS="${MAX_TOKENS:-32768}"      # a reply's budget when a request sets none
 THINKING="${THINKING:-1}"              # think first unless a request turns it off
 # The reasoning effort when a request names none: low, medium, high or xhigh (empty: the chat template's default)

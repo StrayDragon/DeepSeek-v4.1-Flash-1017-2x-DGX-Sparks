@@ -1,0 +1,128 @@
+From: Antigravity <bot@local>
+Subject: [PATCH] lanes: prevent cold-start collapse and multi-stream starvation deadlock in draft calibration
+
+Fixes two failure modes in TF_DS_T25_DRAFT_CAL under multi-stream concurrency:
+1. Cold-start blending: when cal_sum == 0, observeCal now blends against the 1.0 prior
+   with weight w instead of snapping straight to realised/expected (which crashed cal to
+   cal_floor=0.2 on a single unlucky sampled first round).
+2. Starvation recovery: when a calibrated stream is granted 0 drafts for cal_recover_rounds (8)
+   consecutive rounds in shared allocation (where admission threshold > cal_floor), it relaxes
+   cal halfway toward 1.0 instead of permanently deadlocking with 0 drafts.
+diff --git a/zig/src/core/lanes/calibration_test.zig b/zig/src/core/lanes/calibration_test.zig
+index 4599d98..cf0d9ac 100644
+--- a/zig/src/core/lanes/calibration_test.zig
++++ b/zig/src/core/lanes/calibration_test.zig
+@@ -109,16 +109,32 @@ test "the average moves by the weight toward the round's kept and expected draft
+     defer s.deinit(gpa);
+     s.observeCal(0.5, 3.0);
+     try std.testing.expectEqual(@as(f64, 1.0), s.cal);
++    // Cold start blends against the 1.0 prior with weight w instead of snapping straight to cal_floor.
+     s.predict(&.{0.9});
+     s.observeCal(0.5, 0.0);
+-    try std.testing.expectEqual(@as(f64, 0.2), s.cal);
++    try std.testing.expectApproxEqAbs(@as(f64, 0.5), s.cal, 1e-6);
+     s.predict(&.{0.9});
+     s.observeCal(0.5, 1.0);
+-    try std.testing.expectApproxEqAbs(@as(f64, 0.5 / 0.9), s.cal, 1e-6);
++    try std.testing.expectApproxEqAbs(@as(f64, (0.5 * 0.45 + 0.5 * 1.0) / 0.9), s.cal, 1e-6);
+     s.cal = 0.0;
+     try std.testing.expectEqual(@as(f64, 0.2), s.calScale());
+ }
+ 
++test "a cold stream with small weight does not collapse on one zero-kept round, and starved streams recover" {
++    var s = try Stream.init(gpa, .{ .id = "s", .prompt = &.{1}, .max_new = 8 });
++    defer s.deinit(gpa);
++    s.predict(&.{ 0.9, 0.81, 0.729 });
++    s.observeCal(0.05, 0.0);
++    try std.testing.expect(s.cal > 0.95);
++    // Simulate a collapsed stream granted 0 drafts in shared rounds: after cal_recover_rounds it relaxes toward 1.0.
++    s.cal = 0.2;
++    s.cal_kept = 0.2;
++    s.cal_sum = 1.0;
++    for (0..@import("stream.zig").cal_recover_rounds) |_| s.observeStarved();
++    try std.testing.expectApproxEqAbs(@as(f64, 0.6), s.cal, 1e-6);
++    try std.testing.expectEqual(@as(u32, 0), s.cal_starved);
++}
++
+ /// The cal after 20 rounds of 4 drafts whose true per-draft survival is `factor` (its expected kept drafts).
+ fn converged(factor: f64) f64 {
+     var s = Stream.init(gpa, .{ .id = "s", .prompt = &.{1}, .max_new = 8 }) catch unreachable;
+diff --git a/zig/src/core/lanes/stream.zig b/zig/src/core/lanes/stream.zig
+index efeff9b..de78f18 100644
+--- a/zig/src/core/lanes/stream.zig
++++ b/zig/src/core/lanes/stream.zig
+@@ -27,6 +27,7 @@ pub const loop_min_run: usize = 256;
+ pub const loop_warm_in: usize = 64;
+ pub const cal_floor: f64 = 0.2; // the lowest survival scale a stream's calibration applies
+ pub const cal_max: usize = 32; // the granted drafts a round keeps for its calibration
++pub const cal_recover_rounds: u32 = 8; // consecutive 0-grant rounds before a calibrated stream relaxes toward 1.0
+ const cal_steps = 24; // bisections of a round's per-draft survival
+ 
+ /// Return the shortest exact cycle at the end of a combined token prefix.
+@@ -227,6 +228,7 @@ pub const Stream = struct {
+     cal_sum: f64 = 0.0, // (0: no round yet)
+     cal_c: f64 = 1.0, // the per-draft survival the last verified round solved for
+     cal_rounds: u64 = 0, // calibrated verifies, for the log
++    cal_starved: u32 = 0, // consecutive 0-grant rounds while calibration is active
+     copy_width: ?u32 = null,
+     gate: ?call_gate.Gate = null,
+ 
+@@ -275,6 +277,7 @@ pub const Stream = struct {
+         s.granted = null;
+         s.gain = null;
+         s.cal_n = 0;
++        s.cal_starved = 0;
+         s.copy_width = null;
+     }
+ 
+@@ -376,13 +379,29 @@ pub const Stream = struct {
+             s.cal_kept = (1.0 - w) * s.cal_kept + w * realised;
+             s.cal_sum = (1.0 - w) * s.cal_sum + w * expected;
+         } else {
+-            s.cal_kept = realised;
++            // Cold-start blends against the uncalibrated prior (cal = 1.0) with weight w so a single unlucky
++            // sampled round cannot snap cal straight to cal_floor and lock the stream out in shared rounds.
++            s.cal_kept = (1.0 - w) * expected + w * realised;
+             s.cal_sum = expected;
+         }
++        s.cal_starved = 0;
+         s.cal_c = survival(s.cal_raw[0..n], s.cal_kept / s.cal_sum * expected);
+         s.cal = s.cal_c;
+     }
+ 
++    /// Relax a stream that has been granted 0 drafts for `cal_recover_rounds` consecutive rounds so it cannot
++    /// deadlock permanently when shared-round admission thresholds exceed cal_floor.
++    pub fn observeStarved(s: *Stream) void {
++        s.cal_starved += 1;
++        if (s.cal_starved < cal_recover_rounds) return;
++        s.cal_starved = 0;
++        if (s.cal_sum > 0.0) {
++            s.cal_kept = 0.5 * (s.cal_kept + s.cal_sum);
++        }
++        s.cal = std.math.clamp(0.5 * (s.cal + 1.0), cal_floor, 1.0);
++        s.cal_c = s.cal;
++    }
++
+     /// One line on stderr for the probe: the round, what it predicted, and what the next allocation will see.
+     pub fn logCal(s: *Stream, every: u32, rows: usize, kept: usize, tokens: usize) void {
+         s.cal_rounds += 1;
+diff --git a/zig/src/core/lanes/windows.zig b/zig/src/core/lanes/windows.zig
+index b1f52ab..7795cf3 100644
+--- a/zig/src/core/lanes/windows.zig
++++ b/zig/src/core/lanes/windows.zig
+@@ -189,7 +189,14 @@ pub fn allocate(e: *Engine, plans: []Plan) !void {
+             }
+             p.stream.gain = g;
+         }
+-        if (e.cfg.draft_cal > 0.0) p.stream.predict(if (p.kind == .head) rw[0..c] else &.{});
++        if (e.cfg.draft_cal > 0.0) {
++            if (p.kind == .head and c == 0 and chances.len > 0) {
++                p.stream.observeStarved();
++            } else if (p.kind == .head and c > 0) {
++                p.stream.cal_starved = 0;
++            }
++            p.stream.predict(if (p.kind == .head) rw[0..c] else &.{});
++        }
+         if (chances.len == 0 or c == chances.len) continue;
+         if (c == 0) {
+             p.kind = .none;
